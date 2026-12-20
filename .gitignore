@@ -5,7 +5,7 @@
 *.res
 dist/
 # runtime files
-OLEDTextFix.ini
-OLEDTextFix.log
+OLEDTextFix-DWM.ini
+OLEDTextFix-DWM.log
 # Python
 __pycache__/

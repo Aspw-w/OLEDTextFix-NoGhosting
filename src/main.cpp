@@ -1,4 +1,4 @@
-// OLEDTextFix (formerly QDTextFix) — colour fringing reducer for OLED subpixel layouts:
+// OLEDTextFix-DWM (fork of OLEDTextFix, formerly QDTextFix) — colour fringing reducer for OLED subpixel layouts:
 // tuned for QD-OLED triangle (triad) panels, with presets for LG WOLED (RWBG / RGWB)
 //
 // How it works:
@@ -34,8 +34,6 @@
 #include <dxgi1_6.h>
 #include <dcomp.h>
 #include <d3dcompiler.h>
-#include <winhttp.h>
-#include <bcrypt.h>
 
 #include <algorithm>
 #include <atomic>
@@ -144,12 +142,11 @@ struct Config {
     int motionFrames = 3;    // this many changed frames...
     int motionWindowMs = 120;  // ...within this window count as "motion"
     int motionSettleMs = 250;  // re-apply the correction this long after motion stops
-    int updateCheck = 1;       // look for a newer release on GitHub and install it
     int hdr = 0;               // experimental: process HDR (scRGB) desktops instead of pausing
     int overlayTest = OTF_TEST_DEFAULT;      // [Debug] OverlayTest=1: paint the left third of the overlay magenta (is the overlay visible at all?)
-    int diag = OTF_DIAG_DEFAULT;  // write latency / timing statistics to OLEDTextFix.log once per second
+    int diag = OTF_DIAG_DEFAULT;  // write latency / timing statistics to OLEDTextFix-DWM.log once per second
     // Experimental (WOLED only): remove the colour ClearType adds to grey text before the subpixel correction.
-    int ctCancel = 1;          // 1 = on (acts only with a WOLED preset and 8-bit capture)
+    int ctCancel = 0;          // 1 = on (acts only with a WOLED preset and 8-bit capture)
     bool woled = false;        // the active preset is a WOLED layout (set by ApplyPreset / LoadConfig)
     float ctQ0 = 0.50f, ctQ1 = 0.80f;      // colour-cancellation gate: |mean chroma| / mean |chroma| ramp
     float ctLuma = 0.25f;                  // minimum luma contrast in the 7-px window (text-like edge)
@@ -300,7 +297,6 @@ static void LoadConfig() {
     c.enabled = IniInt(L"General", L"Enabled", c.enabled);
     c.autoSuspend = IniInt(L"General", L"AutoSuspendFullscreen", c.autoSuspend);
     c.overlayAlpha = IniInt(L"General", L"OverlayAlpha", c.overlayAlpha);
-    c.updateCheck = IniInt(L"General", L"CheckForUpdates", c.updateCheck);
     c.hdr = IniInt(L"General", L"ExperimentalHDR", c.hdr);
     c.diag = IniInt(L"Debug", L"Diagnostics", c.diag);
     c.overlayTest = std::max(0, std::min(2, IniInt(L"Debug", L"OverlayTest", c.overlayTest)));
@@ -351,7 +347,6 @@ static void SaveConfig() {
     IniPutI(L"General", L"Enabled", c.enabled);
     IniPutI(L"General", L"AutoSuspendFullscreen", c.autoSuspend);
     IniPutI(L"General", L"OverlayAlpha", c.overlayAlpha);
-    IniPutI(L"General", L"CheckForUpdates", c.updateCheck);
     IniPutI(L"General", L"ExperimentalHDR", c.hdr);
     WritePrivateProfileStringW(L"General", L"Preset", c.preset, g_iniPath);
     WritePrivateProfileStringW(L"Performance", L"Gpu", c.gpu, g_iniPath);
@@ -441,6 +436,7 @@ enum Status { ST_STARTING, ST_ACTIVE, ST_DISABLED, ST_FULLSCREEN, ST_HDR, ST_ACM
 static std::atomic<bool> g_running{true};
 static std::atomic<bool> g_forceRedraw{true};
 static std::atomic<bool> g_bypass{false};
+static std::atomic<bool> g_debugView{false};  // Settings > Debug mode: tint corrected pixels (not saved)
 static std::atomic<bool> g_fullscreenSuspend{false};
 static std::atomic<bool> g_restart{false};
 static std::atomic<int> g_status{ST_STARTING};
@@ -455,7 +451,6 @@ static HICON g_icon;
 static RECT g_monRect;  // UI thread uses after render thread sets (via message)
 static const UINT WM_TRAY = WM_APP + 1;
 static const UINT WM_APP_SETRECT = WM_APP + 2;
-static const UINT WM_APP_UPDATE = WM_APP + 3;
 static UINT WM_TASKBARCREATED;
 
 // ---------------------------------------------------------------- monitor enumeration
@@ -525,6 +520,9 @@ struct alignas(16) CBData {
     float wy[3][4];
     int size[4];
     int tile[4];
+    int ctBase[2][4];  // red, blue: x taps for ClearType text (ClearType already shifted them by 1/3 px)
+    float ctWx[2][4];
+    int ctInfo[4];     // x = ClearType-aware (per-pixel ClearType detection on), y = BGR ClearType, z = Debug mode
 };
 
 struct alignas(16) CTData {
@@ -542,10 +540,68 @@ cbuffer CB : register(b0) {
     int4 baseR, baseG, baseB;
     float4 wxR, wxG, wxB;
     float4 wyR, wyG, wyB;
-    int4 sz;
+    int4 sz;        // x, y = width - 1, height - 1; z = transparent where unchanged (see PSMain end); w = linear light (sRGB views)
     int4 tileInfo;  // x = tile size, y = scRGB, z = test mode, w = flat-area threshold (1/255 steps; < 0: raw values, > 0: linear light)
+    int4 baseRc, baseBc;  // red, blue x taps for ClearType text (.x only; y taps are the normal ones)
+    float4 wxRc, wxBc;
+    int4 ctInfo;          // x = ClearType-aware, y = BGR ClearType, z = Debug mode (tint corrected pixels)
 };
 Texture2D<float> motionMask : register(t1);  // 1 = this tile is currently moving
+Texture2D<float4> desk : register(t5);       // the captured desktop itself (tex may be the ClearType pre-pass output)
+
+float3 SrgbToLin(float3 e) { return e <= 0.04045 ? e / 12.92 : pow((e + 0.055) / 1.055, 2.4); }
+float3 LinToSrgb(float3 l) { l = max(l, 0); return l <= 0.0031308 ? l * 12.92 : 1.055 * pow(l, 1.0 / 2.4) - 0.055; }
+
+// Was this pixel drawn by ClearType? Each channel is normalised to its own range over a 7-px row, which makes text of
+// any colour look like white-on-black text, then the three tests of PSCancel run on it: the colour fringes cancel
+// along the row, the row has text-like contrast, and the 3x-rate subpixel signal is smooth (it is jagged for
+// greyscale-antialiased text, icons and photos). 0 = not ClearType, 1 = ClearType. Same maths as ClearTypeGate in
+// core.h (tested there).
+float ClearTypeGate(int2 p) {
+    float3 v[7];
+    float3 lo = 1e9, hi = -1e9;
+    float ylo = 1e9, yhi = -1e9;
+    [unroll] for (int i = 0; i < 7; i++) {
+        float3 c = tex.Load(int3(clamp(p.x + i - 3, 0, sz.x), p.y, 0)).rgb;
+        if (sz.w != 0) c = LinToSrgb(c);
+        v[i] = c;
+        lo = min(lo, c);
+        hi = max(hi, c);
+        float y = dot(c, float3(0.2126, 0.7152, 0.0722));
+        ylo = min(ylo, y);
+        yhi = max(yhi, y);
+    }
+    float3 rg = hi - lo;
+    float3 has = rg > 0.08 ? 1.0 : 0.0;  // channels with enough contrast to tell anything
+    float nh = has.x + has.y + has.z;
+    if (nh == 0) return 0.0;
+    float3 n[7];
+    float3 Cm = 0;
+    float A = 0;
+    [unroll] for (int k = 0; k < 7; k++) {
+        float3 q = (v[k] - lo) / max(rg, 1e-6) * has;
+        q = has > 0.5 ? q : dot(q, 1.0) / nh;  // channels without contrast follow the others
+        n[k] = q;
+        float3 C = q - dot(q, 1.0) / 3.0;
+        Cm += C;
+        A += length(C);
+    }
+    Cm /= 7.0;
+    A /= 7.0;
+    float g = (1.0 - smoothstep(0.5, 0.8, length(Cm) / (A + 1e-3))) * smoothstep(0.02, 0.06, A) * smoothstep(0.10, 0.25, yhi - ylo);
+    if (g > 0.0) {
+        float3 e0 = n[1], e1 = n[2], e2 = n[3], e3 = n[4], e4 = n[5];
+        if (ctInfo.y != 0) { e0 = e0.bgr; e1 = e1.bgr; e2 = e2.bgr; e3 = e3.bgr; e4 = e4.bgr; }
+        float s[11] = {e0.b, e1.r, e1.g, e1.b, e2.r, e2.g, e2.b, e3.r, e3.g, e3.b, e4.r};
+        float D1 = 0, D2 = 0;
+        [unroll] for (int k = 1; k <= 9; k++) {
+            D1 += abs(s[k] - s[k - 1]);
+            D2 += abs(s[k + 1] - 2.0 * s[k] + s[k - 1]);
+        }
+        g *= 1.0 - smoothstep(1.0, 1.3, D2 / (D1 + 3e-3));
+    }
+    return g;
+}
 
 float4 VSMain(uint id : SV_VertexID) : SV_Position {
     float2 uv = float2((id << 1) & 2, id & 2);
@@ -568,7 +624,7 @@ float4 PSMain(float4 pos : SV_Position) : SV_Target {
     }
     // Moving region: leave fully transparent so the real desktop shows through without latency
     if (motionMask.Load(int3(p / tileInfo.x, 0)) > 0.5) return float4(0, 0, 0, 0);
-    float r = 0, g = 0, b = 0;
+    float r = 0, g = 0, b = 0, rc = 0, bc = 0;
     float3 lo = float3(1e9, 1e9, 1e9), hi = float3(-1e9, -1e9, -1e9);
     [unroll] for (int j = 0; j < 4; j++) {
         [unroll] for (int i = 0; i < 4; i++) {
@@ -582,6 +638,10 @@ float4 PSMain(float4 pos : SV_Position) : SV_Target {
             float3 sv = float3(sr, sg, sb);
             lo = min(lo, sv);
             hi = max(hi, sv);
+            if (ctInfo.x != 0) {
+                rc += wxRc[i] * wyR[j] * tex.Load(int3(clamp(p + int2(baseRc.x + i, baseR.y + j), int2(0, 0), sz.xy), 0)).r;
+                bc += wxBc[i] * wyB[j] * tex.Load(int3(clamp(p + int2(baseBc.x + i, baseB.y + j), int2(0, 0), sz.xy), 0)).b;
+            }
         }
     }
     // Flat or smoothly graded area (window shadow, background): nothing to correct, show the real desktop
@@ -591,9 +651,28 @@ float4 PSMain(float4 pos : SV_Position) : SV_Target {
         float3 rg = bb - a;
         if (max(rg.x, max(rg.y, rg.z)) < abs(tileInfo.w) / 255.0) return float4(0, 0, 0, 0);
     }
+    // ClearType already drew red and blue shifted by 1/3 px: take that off only where ClearType drew, not on icons,
+    // photos or greyscale text (scRGB desktops: everywhere, as before)
+    float k = 0;
+    if (ctInfo.x != 0) {
+        k = tileInfo.y != 0 ? 1.0 : ClearTypeGate(p);
+        r = lerp(r, rc, k);
+        b = lerp(b, bc, k);
+    }
     // HDR / Advanced Color desktops are scRGB (linear, FP16): values above 1 and below 0 are valid
     if (tileInfo.y != 0) return float4(r, g, b, 1.0);
-    return float4(saturate(float3(r, g, b)), 1.0);
+    float3 F = saturate(float3(r, g, b));
+    float3 P = desk.Load(int3(p, 0)).rgb;
+    // Pixels the correction changes by at most 2 steps (in 8 bits) are fully transparent, so the live desktop shows
+    // there with no latency; the others are opaque. Only alpha 0 and 1 look the same in every blend path: partially
+    // transparent "residual" pixels (c + (1 - a) * D) visibly changed whole images on real hardware, even through a
+    // DComp surface. The 2-step allowance keeps image noise and near-flat areas live (less to lag behind when moving).
+    float3 Fs = sz.w != 0 ? LinToSrgb(F) : F, Ps = sz.w != 0 ? LinToSrgb(P) : P;
+    bool changed = any(abs(round(Fs * 255.0) - round(Ps * 255.0)) > 2.0);
+    // Debug mode: tint every pixel the correction changes; green = detected as ClearType text, magenta = other
+    if (ctInfo.z != 0) return changed ? float4(lerp(F, k > 0.5 ? float3(0, 1, 0) : float3(1, 0, 1), 0.5), 1.0) : 0.0;
+    if (sz.z != 0 && !changed) return float4(0, 0, 0, 0);
+    return float4(F, 1.0);
 }
 
 // Change detector: draws a pixel only where the new capture differs from the stored one. An occlusion predicate
@@ -603,8 +682,10 @@ Texture2D<float4> diffNew : register(t2);
 Texture2D<float4> diffOld : register(t3);
 float4 PSDiff(float4 pos : SV_Position) : SV_Target {
     int3 p = int3(int2(pos.xy), 0);
-    if (all(diffNew.Load(p) == diffOld.Load(p))) discard;
-    return float4(1, 1, 1, 1);
+    float3 d = abs(diffNew.Load(p).rgb - diffOld.Load(p).rgb);
+    float m = max(d.x, max(d.y, d.z));
+    if (m == 0) discard;
+    return m.xxxx;  // how much it changed: the per-tile reduction keeps the largest change of each tile
 }
 
 // Reduces the PSDiff output to one value per 64x64 tile (the motion tile size), so that a desktop update reported
@@ -633,8 +714,6 @@ cbuffer CTCB : register(b1) {
 
 static const float3 LW = float3(0.2126, 0.7152, 0.0722);
 
-float3 SrgbToLin(float3 e) { return e <= 0.04045 ? e / 12.92 : pow((e + 0.055) / 1.055, 2.4); }
-float3 LinToSrgb(float3 l) { l = max(l, 0); return l <= 0.0031308 ? l * 12.92 : 1.055 * pow(l, 1.0 / 2.4) - 0.055; }
 float  Ramp(float e0, float e1, float x) { return smoothstep(e0, e1, x); }
 
 float4 PSCancel(float4 pos : SV_Position) : SV_Target {
@@ -810,8 +889,14 @@ struct Renderer {
     const char* lastRefine = "not checked";  // what happened to the last large update (shown in the Motion log)
     int refineTimeouts = 0;
     std::vector<unsigned char> tileChanged;
+    bool tileMag = false;    // tileChanged holds this update's largest change per tile (1/255 steps)
+    bool deferMark = false;  // this update's motion is marked later, by PollCheck
+    bool checkInFlight = false;  // a change check is still running on the GPU (tileStage not read yet)
+    LONGLONG checkStart = 0;
     int dRefined = 0;        // diagnostics: large updates narrowed down to the tiles that really changed
     int dSame = 0;           // diagnostics: desktop updates whose pixels were identical
+    int dFade = 0;           // diagnostics: tile changes too small to count as motion (kept corrected)
+    int dNoise = 0;          // diagnostics: of those, updates whose pixels changed by at most kNoise
     UINT w = 0, h = 0;
     bool haveFrame = false;
     std::vector<uint8_t> meta;
@@ -831,6 +916,7 @@ struct Renderer {
     std::vector<LONGLONG> tFirst, tUntil;
     std::vector<uint16_t> tCount;
     std::vector<uint8_t> mask, lastMask;
+    int reachX = 1 << 20, reachY = 1 << 20;  // how far (px) the last draw read from each output pixel; huge until drawn
     Com<ID3D11Texture2D> maskTex;
     Com<ID3D11ShaderResourceView> maskSrv;
 
@@ -895,6 +981,7 @@ struct Renderer {
         cmpTex.reset();
         cmpRt.reset();
         diffFailed = false;
+        checkInFlight = deferMark = tileMag = false;
         tw = th = 0;
     }
 
@@ -1403,27 +1490,70 @@ struct Renderer {
     }
 
     // Reads back which tiles changed (written by the PSTile pass in RectsDiffer) and narrows `rects` to them.
-    // Waits at most ~4 ms in total for the GPU; on any problem the rects are left as reported.
-    void RefineFromTiles(LONGLONG t0, LONGLONG freq) {
+    // The result is waited for only briefly. When the GPU is busy (a game, a local AI model) it can take 10+ ms, and
+    // waiting delayed every update by that much (heavy ghosting while scrolling). Then the update is drawn at once,
+    // and the result is used when it arrives (PollCheck), for motion only. Marking the whole reported area as moving
+    // instead made the whole screen go uncorrected for a few hundred ms, again and again.
+    static constexpr int kGpuWaitMs = 3;
+    // Sleep(1) lasts up to 15.6 ms with the default timer resolution, far longer than the wait itself: only yield.
+    static void GpuWaitPause(LONGLONG) { SwitchToThread(); }
+
+    // A tile counts as changed only when some pixel changed by more than this (1/255 steps). Browsers redraw large
+    // areas on every mouse move with values that differ by a step or two (dithered gradients, re-rasterised layers);
+    // counting those made half the screen "moving" (shown uncorrected) and flicker while the mouse moved. The stored
+    // copy then lags those pixels by at most this much, which a later, larger change updates.
+    static constexpr int kNoise = 3;
+    // A tile counts toward "moving" (shown uncorrected) only when some pixel changed by more than this within one
+    // update. Hover fades and colour transitions change a few steps per frame and stay corrected: one frame of
+    // overlay lag there is invisible. Scrolling, video and games move edges (large steps) and still count.
+    static constexpr int kMotionStep = 24;
+
+    // Returns false when only noise changed (the update is treated like an identical frame), true otherwise.
+    // Copies the mapped per-tile result into tileChanged (largest change per tile, noise dropped) and unmaps it.
+    // Returns the number of tiles that really changed.
+    int ReadTiles(const D3D11_MAPPED_SUBRESOURCE& m) {
+        tileChanged.assign((size_t)tw * th, 0);
+        int real = 0;
+        for (int y = 0; y < th; y++) {
+            const uint8_t* row = (const uint8_t*)m.pData + (size_t)y * m.RowPitch;
+            for (int x = 0; x < tw; x++) real += (tileChanged[(size_t)y * tw + x] = row[x] > kNoise ? row[x] : 0) != 0;
+        }
+        ctx->Unmap(tileStage.get(), 0);
+        tileMag = true;
+        return real;
+    }
+
+    // A check that finished after its update was drawn: mark motion from its per-tile result.
+    void PollCheck(LONGLONG now, LONGLONG freq, const Config& c) {
+        D3D11_MAPPED_SUBRESOURCE m;
+        HRESULT hr = ctx->Map(tileStage.get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
+        if (hr == DXGI_ERROR_WAS_STILL_DRAWING && now - checkStart < freq) return;
+        checkInFlight = false;
+        if (FAILED(hr)) return;
+        if (!ReadTiles(m)) return;
+        MarkTiles(now, freq, c, RefineRects(std::vector<RECT>{RECT{0, 0, (LONG)w, (LONG)h}}, tileChanged, tw, th, TILE, (long)w, (long)h));
+    }
+
+    bool RefineFromTiles(LONGLONG t0, LONGLONG freq) {
         D3D11_MAPPED_SUBRESOURCE m;
         HRESULT hr;
         while ((hr = ctx->Map(tileStage.get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m)) == DXGI_ERROR_WAS_STILL_DRAWING) {
             LARGE_INTEGER t;
             QueryPerformanceCounter(&t);
-            if ((t.QuadPart - t0) * 1000 > freq * 4) {
-                lastRefine = "not narrowed: GPU readback took over 4 ms";
+            if ((t.QuadPart - t0) * 1000 > freq * kGpuWaitMs) {
+                lastRefine = "checked after drawing: GPU busy";
+                checkInFlight = deferMark = true;
+                checkStart = t.QuadPart;
                 if (++refineTimeouts <= 5 || refineTimeouts % 500 == 0)
-                    Log("Change detector: tile readback took over 4 ms (%d times)", refineTimeouts);
-                return;
+                    Log("Change detector: GPU busy, result used after drawing (%d times)", refineTimeouts);
+                return true;
             }
-            YieldProcessor();
+            GpuWaitPause((t.QuadPart - t0) * 1000 / freq);
         }
-        if (FAILED(hr)) { lastRefine = "not narrowed: readback failed"; return; }
-        tileChanged.assign((size_t)tw * th, 0);
-        for (int y = 0; y < th; y++) memcpy(&tileChanged[(size_t)y * tw], (const uint8_t*)m.pData + (size_t)y * m.RowPitch, (size_t)tw);
-        ctx->Unmap(tileStage.get(), 0);
+        if (FAILED(hr)) { lastRefine = "not narrowed: readback failed"; return true; }
+        if (!ReadTiles(m)) { dNoise++; return false; }
         std::vector<RECT> refined = RefineRects(rects, tileChanged, tw, th, TILE, (long)w, (long)h);
-        if (refined.empty()) { lastRefine = "not narrowed: no changed tile found"; return; }
+        if (refined.empty()) { lastRefine = "not narrowed: no changed tile found"; return true; }
         int n = 0;
         for (unsigned char v : tileChanged) n += v != 0;
         static char buf[64];
@@ -1431,6 +1561,7 @@ struct Renderer {
         lastRefine = buf;
         rects.swap(refined);
         dRefined++;
+        return true;
     }
 
     // True if any pixel inside the current rects differs between cmpTex (new) and src[0] (stored).
@@ -1485,29 +1616,35 @@ struct Renderer {
         LARGE_INTEGER t0, t1, f;
         QueryPerformanceFrequency(&f);
         QueryPerformanceCounter(&t0);
+        if (tiles) return RefineFromTiles(t0.QuadPart, f.QuadPart);  // the per-tile result also says "nothing changed"
         HRESULT hr;
         while ((hr = ctx->GetData(qDiff.get(), &any, sizeof any, 0)) == S_FALSE) {
             QueryPerformanceCounter(&t1);
-            if ((t1.QuadPart - t0.QuadPart) * 1000 > f.QuadPart * 4) {  // GPU busy: do not wait, just redraw
-                lastRefine = "not narrowed: GPU busy for over 4 ms";
+            if ((t1.QuadPart - t0.QuadPart) * 1000 > f.QuadPart * kGpuWaitMs) {  // GPU stuck: just redraw
+                lastRefine = "not narrowed: GPU busy for too long";
                 return true;
             }
-            YieldProcessor();
+            GpuWaitPause((t1.QuadPart - t0.QuadPart) * 1000 / f.QuadPart);
         }
         if (hr != S_OK) return true;
-        if (any != FALSE && tiles) RefineFromTiles(t0.QuadPart, f.QuadPart);
         return any != FALSE;
     }
 
     // Same-GPU path: copy only the changed regions of the new frame into our persistent copy of the desktop
     // (the first frame after a (re)start reports the whole screen as one region).
     // Returns false when the pixels turned out to be identical to what we already have.
-    bool IngestSameGpu(ID3D11Texture2D* frame) {
+    // hidden: the update only touches tiles the overlay leaves transparent, so the identical-frame check is skipped
+    bool IngestSameGpu(ID3D11Texture2D* frame, bool hidden) {
+        tileMag = deferMark = false;
         double area = 0;
         for (const RECT& r : rects) area += (double)(r.right - r.left) * (r.bottom - r.top);
         lastRefine = "small update, not checked";
+        if (checkInFlight && !hidden && area >= 0.25 * w * h) {  // the running check decides motion when it arrives
+            deferMark = true;
+            lastRefine = "check still running";
+        }
         // Only large updates are checked: small ones are real in practice and not worth the extra pass
-        if (haveFrame && GetCfg().skipUnchanged && area >= 0.25 * w * h && EnsureDiff()) {
+        if (!hidden && !checkInFlight && haveFrame && GetCfg().skipUnchanged && area >= 0.25 * w * h && EnsureDiff()) {
             for (const RECT& r : rects) {
                 D3D11_BOX box = BoxOf(r);
                 ctx->CopySubresourceRegion(cmpTex.get(), 0, r.left, r.top, 0, frame, 0, &box);
@@ -1655,25 +1792,44 @@ struct Renderer {
                 memcpy(d.wx[ch], id, sizeof id);
                 memcpy(d.wy[ch], id, sizeof id);
             } else {
-                // ClearType-compatible mode: ClearType already draws red shifted by -1/3 px and blue by +1/3 px
-                // (reversed for BGR). Required shift = panel position - position ClearType assumes.
-                float ct = 0;
-                if (c.cleartype && !ctOn && ch != 1) ct = ((ch == 0) != g_ctBGR.load()) ? -1.0f / 3 : 1.0f / 3;
-                ChannelTaps((c.off[ch][0] - ct) * c.strength + lumX, c.kernel, d.base[ch][0], d.wx[ch]);
+                ChannelTaps(c.off[ch][0] * c.strength + lumX, c.kernel, d.base[ch][0], d.wx[ch]);
                 ChannelTaps(c.off[ch][1] * (StrengthYShown(c) ? c.strengthY : c.strength) + lumY, c.kernel, d.base[ch][1], d.wy[ch]);
             }
         }
+        // ClearType-compatible mode: ClearType already draws red shifted by -1/3 px and blue by +1/3 px (reversed for
+        // BGR), so for ClearType pixels the required shift is panel position - position ClearType assumes. The shader
+        // detects ClearType pixels and uses these taps only there.
+        const bool bgr = g_ctBGR.load();
+        d.ctInfo[0] = (c.cleartype && !ctOn && !bypass) ? 1 : 0;
+        d.ctInfo[1] = bgr ? 1 : 0;
+        d.ctInfo[2] = g_debugView ? 1 : 0;
+        for (int k = 0; k < 2 && d.ctInfo[0]; k++) {
+            int ch = k ? 2 : 0;
+            float ct = ((ch == 0) != bgr) ? -1.0f / 3 : 1.0f / 3;
+            ChannelTaps((c.off[ch][0] - ct) * c.strength + lumX, c.kernel, d.ctBase[k][0], d.ctWx[k]);
+        }
+        reachX = reachY = 0;
+        for (int ch = 0; ch < 3; ch++) {  // taps sit at base .. base + 3
+            reachX = std::max(reachX, std::max(-d.base[ch][0], d.base[ch][0] + 3));
+            reachY = std::max(reachY, std::max(-d.base[ch][1], d.base[ch][1] + 3));
+        }
+        if (ctOn) reachX += 3;                        // the ClearType pre-pass reads 3 px left and right
+        for (int k = 0; k < 2 && d.ctInfo[0]; k++)    // ClearType taps, and ClearTypeGate's 7-px row
+            reachX = std::max(reachX, std::max(3, std::max(-d.ctBase[k][0], d.ctBase[k][0] + 3)));
+        if (c.overlayTest) reachX = reachY = 1 << 20;  // test patterns read further: always redraw
         d.size[0] = (int)w - 1;
         d.size[1] = (int)h - 1;
         d.tile[0] = TILE;
         d.tile[2] = c.overlayTest;
-        {
-            Com<ID3D11RenderTargetView>* v0 = cross ? outRtv : rtv;
-            bool lin0 = c.linear && srv[cur][1] && v0[1];
-            bool scrgb = capFmt == DXGI_FORMAT_R16G16B16A16_FLOAT;
-            d.tile[3] = (c.flatSkip > 0 && !bypass && !ctOn && !scrgb) ? (lin0 ? c.flatSkip : -c.flatSkip) : 0;
-        }
-        d.tile[1] = capFmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? 1 : 0;  // scRGB: no clamping
+        Com<ID3D11RenderTargetView>* views = cross ? outRtv : rtv;
+        bool lin = c.linear && srv[cur][1] && views[1];
+        bool scrgb = capFmt == DXGI_FORMAT_R16G16B16A16_FLOAT;
+        d.tile[3] = (c.flatSkip > 0 && !bypass && !ctOn && !scrgb) ? (lin ? c.flatSkip : -c.flatSkip) : 0;
+        d.tile[1] = scrgb ? 1 : 0;  // scRGB: no clamping
+        // Transparent-where-unchanged compares in 8-bit values. shortcut: scRGB / 10-bit desktops keep the fully
+        // opaque overlay, upgrade by comparing at their precision once tested on such a desktop.
+        d.size[2] = capFmt == DXGI_FORMAT_B8G8R8A8_UNORM ? 1 : 0;
+        d.size[3] = lin ? 1 : 0;
         ctx->UpdateSubresource(maskTex.get(), 0, nullptr, mask.data(), (UINT)tw, 0);
         lastMask = mask;
         D3D11_MAPPED_SUBRESOURCE m;
@@ -1681,8 +1837,6 @@ struct Renderer {
             memcpy(m.pData, &d, sizeof d);
             ctx->Unmap(cb.get(), 0);
         }
-        Com<ID3D11RenderTargetView>* views = cross ? outRtv : rtv;
-        bool lin = c.linear && srv[cur][1] && views[1];
         ID3D11RenderTargetView* rt = lin ? views[1].get() : views[0].get();
         ID3D11ShaderResourceView* sv = srv[cur][lin ? 1 : 0].get();
         D3D11_VIEWPORT vp{0, 0, (float)w, (float)h, 0, 1};
@@ -1723,9 +1877,12 @@ struct Renderer {
         ctx->PSSetConstantBuffers(0, 1, &b);
         ID3D11ShaderResourceView* svs[2] = {sv, maskSrv.get()};
         ctx->PSSetShaderResources(0, 2, svs);
+        ID3D11ShaderResourceView* deskSv = srv[cur][lin ? 1 : 0].get();
+        ctx->PSSetShaderResources(5, 1, &deskSv);
         ctx->Draw(3, 0);
         ID3D11ShaderResourceView* nullSrv[2] = {};
         ctx->PSSetShaderResources(0, 2, nullSrv);
+        ctx->PSSetShaderResources(5, 1, nullSrv);
         if (diagOn) DiagGpuEnd();
         if (cross && !TransferToDisplay()) return;
         LARGE_INTEGER pf, p0, p1;
@@ -1781,15 +1938,16 @@ struct Renderer {
     }
 
     // Mark tiles of changed regions: a tile that changes repeatedly within a short time counts as "moving"
-    void MarkTiles(LONGLONG now, LONGLONG freq, const Config& c) {
+    void MarkTiles(LONGLONG now, LONGLONG freq, const Config& c, const std::vector<RECT>& rs) {
         if (!tw) return;
         LONGLONG win = freq * c.motionWindowMs / 1000, settle = freq * c.motionSettleMs / 1000;
-        for (const RECT& r : rects) {
+        for (const RECT& r : rs) {
             int x0 = r.left / TILE, x1 = (r.right - 1) / TILE, y0 = r.top / TILE, y1 = (r.bottom - 1) / TILE;
             for (int ty = std::max(0, y0); ty <= std::min(th - 1, y1); ty++)
                 for (int tx = std::max(0, x0); tx <= std::min(tw - 1, x1); tx++) {
                     size_t i = (size_t)ty * tw + tx;
-                    if (now < tUntil[i]) { tUntil[i] = now + settle; continue; }
+                    if (now < tUntil[i]) { tUntil[i] = now + settle; continue; }  // moving: any change keeps it moving
+                    if (tileMag && tileChanged[i] <= kMotionStep) { dFade += tileChanged[i] != 0; continue; }
                     if (now - tFirst[i] > win) { tFirst[i] = now; tCount[i] = 1; }
                     else if (++tCount[i] >= c.motionFrames) tUntil[i] = now + settle;
                 }
@@ -1903,7 +2061,9 @@ struct Renderer {
                     if (!rects.empty() && SUCCEEDED(res.as(t))) {
                         LARGE_INTEGER tI0, tI1;
                         QueryPerformanceCounter(&tI0);
-                        bool changed = cross ? IngestCross(t.get()) : IngestSameGpu(t.get());
+                        // a windowed game: every frame changes only tiles already shown transparent as "moving"
+                        bool hidden = RectsInsideMask(rects, lastMask, tw, th, TILE, (long)w, (long)h, reachX, reachY);
+                        bool changed = cross ? IngestCross(t.get()) : IngestSameGpu(t.get(), hidden);
                         QueryPerformanceCounter(&tI1);
                         if (c.diag) {
                             double d = ms(tI1.QuadPart - tI0.QuadPart);
@@ -1912,10 +2072,12 @@ struct Renderer {
                         }
                         haveFrame = true;
                         if (changed) {
-                            if (!pending && fi.LastPresentTime.QuadPart) pendingSince = fi.LastPresentTime.QuadPart;
-                            pending = true;
+                            if (!hidden) {  // otherwise the overlay would show exactly the same pixels: no draw, no present
+                                if (!pending && fi.LastPresentTime.QuadPart) pendingSince = fi.LastPresentTime.QuadPart;
+                                pending = true;
+                            }
                             QueryPerformanceCounter(&now);
-                            MarkTiles(now.QuadPart, freq.QuadPart, c);
+                            if (!deferMark) MarkTiles(now.QuadPart, freq.QuadPart, c, rects);
                             if (cross) acc.insert(acc.end(), rects.begin(), rects.end());
                         }
                     }
@@ -1926,6 +2088,7 @@ struct Renderer {
 
             if (haveFrame && tw) {
                 QueryPerformanceCounter(&now);
+                if (checkInFlight) PollCheck(now.QuadPart, freq.QuadPart, c);
                 if (BuildMask(now.QuadPart, c.motionBypass && !g_bypass, &motionTiles)) {
                     pending = true;   // a region started or stopped moving
                     accFull = true;   // move the whole screen in cross mode
@@ -2009,14 +2172,14 @@ struct Renderer {
                     }
                     if (dda || frames) {
                         Log("DIAG dda=%d draw=%d moveTiles<=%d rects<=%d area=%.0f/%.0f px acq=%.2f/%.2f ingest=%.2f/%.2f render=%.2f/%.2f "
-                            "present=%.2f/%.2f gpu=%.2f/%.2f lat=%.2f/%.2f buckets=%d/%d/%d/%d timeouts=%d same=%d refined=%d",
+                            "present=%.2f/%.2f gpu=%.2f/%.2f lat=%.2f/%.2f buckets=%d/%d/%d/%d timeouts=%d same=%d noise=%d fade=%d refined=%d",
                             dda, frames, dMaxTiles, dMaxRects, dArea.avg(), dArea.mx, dAcq.avg(), dAcq.mx, dIngest.avg(), dIngest.mx,
                             dRender.avg(), dRender.mx, dPresent.avg(), dPresent.mx, dGpu.avg(), dGpu.mx, dLat.avg(), dLat.mx,
-                            dBuckets[0], dBuckets[1], dBuckets[2], dBuckets[3], dTimeouts, dSame, dRefined);
+                            dBuckets[0], dBuckets[1], dBuckets[2], dBuckets[3], dTimeouts, dSame, dNoise, dFade, dRefined);
                     }
                     dAcq.reset(); dIngest.reset(); dRender.reset(); dPresent.reset(); dGpu.reset(); dLat.reset(); dArea.reset();
                     dBuckets[0] = dBuckets[1] = dBuckets[2] = dBuckets[3] = 0;
-                    dMaxRects = dMaxTiles = dTimeouts = dSame = dRefined = 0;
+                    dMaxRects = dMaxTiles = dTimeouts = dSame = dNoise = dFade = dRefined = 0;
                 }
                 g_fps = frames;
                 g_ddaFps = dda;
@@ -2068,7 +2231,7 @@ static bool IsFullscreenAppOnTarget() {
 // ---------------------------------------------------------------- autostart
 
 static const wchar_t* kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-static const wchar_t* kAppName = L"OLEDTextFix";
+static const wchar_t* kAppName = L"OLEDTextFix-DWM";
 
 static bool AutostartEnabled() {
     HKEY k;
@@ -2141,7 +2304,7 @@ static const wchar_t* StatusText() {
         case ST_ACM: return L"Auto Color Management is on — paused (turn it off in Windows display settings)";
         case ST_FORMAT: return L"Unsupported desktop colour format — paused (see log)";
         case ST_WAITING: return L"Waiting for capture";
-        case ST_ERROR: return L"Error — see OLEDTextFix.log";
+        case ST_ERROR: return L"Error — see OLEDTextFix-DWM.log";
         default: return L"Starting";
     }
 }
@@ -2151,7 +2314,7 @@ static void TrayAdd(bool modify = false) {
     // (issue #3: a burst every 2 s). The periodic refresh therefore only acts when the tooltip text changed.
     static wchar_t lastTip[128] = L"";
     wchar_t tip[128];
-    swprintf(tip, 128, L"OLEDTextFix — %ls", StatusText());
+    swprintf(tip, 128, L"OLEDTextFix-DWM — %ls", StatusText());
     if (modify && !wcscmp(tip, lastTip)) return;
     wcscpy(lastTip, tip);
     NOTIFYICONDATAW n{};
@@ -2199,153 +2362,11 @@ static void ApplyPreset(int i) {
     SyncControls();
 }
 
-// ---------------------------------------------------------------- self-update
-
-// Looks at the latest GitHub release; if it is newer, downloads OLEDTextFix.exe and its .sha256 from
-// that release over HTTPS, checks the hash, and swaps the exe in place (a running exe can be renamed,
-// so the old copy moves to OLEDTextFix.exe.old and is deleted on the next start). The new version
-// takes effect after a restart (tray menu).
 #ifndef APP_VERSION
 #define APP_VERSION "1.0"
 #endif
 #define WL2_(x) L##x
 #define WL_(x) WL2_(x)
-static const wchar_t* kRepo = L"/oguz463/OLEDTextFix";
-static const wchar_t* kReleasesPage = L"https://github.com/oguz463/OLEDTextFix/releases/latest";
-
-enum UpdState { UPD_IDLE = 0, UPD_BUSY, UPD_UPTODATE, UPD_READY, UPD_MANUAL, UPD_FAILED };
-static std::atomic<int> g_updState{UPD_IDLE};
-static wchar_t g_updVer[40];
-
-static bool HttpGet(const wchar_t* host, const std::wstring& path, std::string& out, size_t maxBytes) {
-    out.clear();
-    bool ok = false;
-    HINTERNET ses = WinHttpOpen(L"OLEDTextFix/" WL_(APP_VERSION), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0);
-    if (!ses) return false;
-    WinHttpSetTimeouts(ses, 10000, 10000, 20000, 60000);
-    HINTERNET con = WinHttpConnect(ses, host, INTERNET_DEFAULT_HTTPS_PORT, 0);
-    HINTERNET req = con ? WinHttpOpenRequest(con, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                             WINHTTP_FLAG_SECURE)
-                        : nullptr;
-    if (req && WinHttpSendRequest(req, L"Accept: application/vnd.github+json\r\n", (DWORD)-1L, nullptr, 0, 0, 0) &&
-        WinHttpReceiveResponse(req, nullptr)) {
-        DWORD code = 0, sz = sizeof(code);
-        WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &code, &sz, nullptr);
-        if (code == 200) {
-            ok = true;
-            for (;;) {
-                DWORD avail = 0;
-                if (!WinHttpQueryDataAvailable(req, &avail)) { ok = false; break; }
-                if (avail == 0) break;
-                if (out.size() + avail > maxBytes) { ok = false; break; }
-                size_t at = out.size();
-                out.resize(at + avail);
-                DWORD got = 0;
-                if (!WinHttpReadData(req, &out[at], avail, &got)) { ok = false; break; }
-                out.resize(at + got);
-            }
-        } else {
-            Log("Update: HTTP %lu for %ls", code, path.c_str());
-        }
-    }
-    if (req) WinHttpCloseHandle(req);
-    if (con) WinHttpCloseHandle(con);
-    WinHttpCloseHandle(ses);
-    return ok;
-}
-
-static bool Sha256Hex(const std::string& data, std::string& hex) {
-    BCRYPT_ALG_HANDLE alg = nullptr;
-    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) return false;
-    UCHAR h[32];
-    NTSTATUS st = BCryptHash(alg, nullptr, 0, (PUCHAR)data.data(), (ULONG)data.size(), h, 32);
-    BCryptCloseAlgorithmProvider(alg, 0);
-    if (st < 0) return false;
-    static const char* d = "0123456789abcdef";
-    hex.clear();
-    for (UCHAR b : h) { hex += d[b >> 4]; hex += d[b & 15]; }
-    return true;
-}
-
-static DWORD WINAPI UpdateThread(LPVOID) {
-    auto finish = [](int st) {
-        g_updState = st;
-        PostMessageW(g_msgWnd, WM_APP_UPDATE, st, 0);
-    };
-    std::string json;
-    if (!HttpGet(L"api.github.com", std::wstring(L"/repos") + kRepo + L"/releases/latest", json, 1 << 20)) {
-        Log("Update: could not reach GitHub");
-        finish(UPD_FAILED);
-        return 0;
-    }
-    char tag[40] = {};
-    size_t k = json.find("\"tag_name\"");
-    if (k != std::string::npos) {
-        k = json.find('"', json.find(':', k) + 1);
-        size_t e = k == std::string::npos ? k : json.find('"', k + 1);
-        if (e != std::string::npos && e - k - 1 < sizeof(tag)) json.copy(tag, e - k - 1, k + 1);
-    }
-    for (char* q = tag; *q; q++)  // the tag ends up in a URL: only plain characters
-        if (!(isalnum((unsigned char)*q) || *q == '.' || *q == '-' || *q == '_')) { tag[0] = 0; break; }
-    if (!tag[0]) { Log("Update: no usable tag in the response"); finish(UPD_FAILED); return 0; }
-    if (!IsNewerVersion(tag, APP_VERSION)) {
-        Log("Update: %s is the latest (running %s)", tag, APP_VERSION);
-        finish(UPD_UPTODATE);
-        return 0;
-    }
-    MultiByteToWideChar(CP_UTF8, 0, tag, -1, g_updVer, 40);
-    Log("Update: %s is available (running %s)", tag, APP_VERSION);
-
-    std::wstring base = std::wstring(kRepo) + L"/releases/download/" + g_updVer + L"/";
-    std::string exe, sum;
-    if (!HttpGet(L"github.com", base + L"OLEDTextFix.exe", exe, 64u << 20) || !HttpGet(L"github.com", base + L"OLEDTextFix.exe.sha256", sum, 4096)) {
-        Log("Update: release has no downloadable exe/hash; manual update needed");
-        finish(UPD_MANUAL);
-        return 0;
-    }
-    std::string hex;
-    bool good = exe.size() > 100000 && exe[0] == 'M' && exe[1] == 'Z' && sum.size() >= 64 && Sha256Hex(exe, hex);
-    if (good) {
-        for (int i = 0; i < 64; i++)
-            if (tolower((unsigned char)sum[i]) != hex[i]) { good = false; break; }
-    }
-    if (!good) { Log("Update: downloaded file failed the integrity check"); finish(UPD_FAILED); return 0; }
-
-    std::wstring nw = std::wstring(g_exePath) + L".new", old = std::wstring(g_exePath) + L".old";
-    HANDLE f = CreateFileW(nw.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    DWORD wr = 0;
-    bool wrote = f != INVALID_HANDLE_VALUE && WriteFile(f, exe.data(), (DWORD)exe.size(), &wr, nullptr) && wr == exe.size();
-    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
-    if (!wrote) { Log("Update: cannot write next to the exe (%lu)", GetLastError()); DeleteFileW(nw.c_str()); finish(UPD_MANUAL); return 0; }
-    DeleteFileW(old.c_str());
-    if (!MoveFileExW(g_exePath, old.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        Log("Update: cannot rename the running exe (%lu)", GetLastError());
-        DeleteFileW(nw.c_str());
-        finish(UPD_MANUAL);
-        return 0;
-    }
-    if (!MoveFileExW(nw.c_str(), g_exePath, 0)) {
-        Log("Update: cannot move the new exe into place (%lu); rolling back", GetLastError());
-        MoveFileExW(old.c_str(), g_exePath, MOVEFILE_REPLACE_EXISTING);
-        DeleteFileW(nw.c_str());
-        finish(UPD_FAILED);
-        return 0;
-    }
-    Log("Update: installed %ls, restart to use it", g_updVer);
-    finish(UPD_READY);
-    return 0;
-}
-
-static void StartUpdateCheck() {
-    int idle = UPD_IDLE;
-    int cur = g_updState.load();
-    if (cur == UPD_BUSY || cur == UPD_READY) return;
-    (void)idle;
-    g_updState = UPD_BUSY;
-    HANDLE t = CreateThread(nullptr, 0, UpdateThread, nullptr, 0, nullptr);
-    if (t) CloseHandle(t);
-    else g_updState = UPD_FAILED;
-}
 
 static void TrayBalloon(const wchar_t* title, const wchar_t* text) {
     NOTIFYICONDATAW n{};
@@ -2360,30 +2381,13 @@ static void TrayBalloon(const wchar_t* title, const wchar_t* text) {
 }
 
 static wchar_t g_autoNote[256] = L"";  // shown once after the first start (auto-picked preset)
-static bool g_updManual = false;  // the check was started from the menu: report "up to date" / errors too
-
-static void OnUpdateResult(int st) {
-    wchar_t b[256];
-    if (st == UPD_READY) {
-        swprintf(b, 256, L"%ls is installed. Right-click the tray icon and choose \"Restart to finish updating\".", g_updVer);
-        TrayBalloon(L"OLEDTextFix updated", b);
-    } else if (st == UPD_MANUAL) {
-        swprintf(b, 256, L"%ls is available. Right-click the tray icon to open the download page.", g_updVer);
-        TrayBalloon(L"OLEDTextFix update available", b);
-    } else if (g_updManual && st == UPD_UPTODATE) {
-        TrayBalloon(L"OLEDTextFix", L"You have the latest version (" WL_(APP_VERSION) L").");
-    } else if (g_updManual && st == UPD_FAILED) {
-        TrayBalloon(L"OLEDTextFix", L"Could not check for updates. See OLEDTextFix.log.");
-    }
-    g_updManual = false;
-}
 
 // ---------------------------------------------------------------- tray menu
 
 enum {
-    ID_ENABLE = 100, ID_SETTINGS, ID_EXIT, ID_UPD_CHECK, ID_UPD_AUTO, ID_UPD_RESTART, ID_UPD_OPEN,
+    ID_ENABLE = 100, ID_SETTINGS, ID_EXIT,
     ID_PRESET0 = 300,  // ..399
-    HK_TOGGLE = 1, HK_CAL = 2,
+    HK_CAL = 2,
 };
 
 static void ShowTrayMenu() {
@@ -2394,7 +2398,7 @@ static void ShowTrayMenu() {
     swprintf(st, 160, L"Status: %ls  (v%ls)", StatusText(), WL_(APP_VERSION));
     AppendMenuW(m, MF_STRING | MF_GRAYED, 0, st);
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING | (c.enabled ? MF_CHECKED : 0), ID_ENABLE, L"Enabled\tCtrl+Alt+F");
+    AppendMenuW(m, MF_STRING | (c.enabled ? MF_CHECKED : 0), ID_ENABLE, L"Enabled");
     AppendMenuW(m, MF_STRING | MF_DEFAULT, ID_SETTINGS, L"Settings...\tCtrl+Alt+C");
     HMENU pm = CreatePopupMenu();
     for (size_t i = 0; i < g_presets.size() && i < 100; i++) {
@@ -2402,20 +2406,6 @@ static void ShowTrayMenu() {
         AppendMenuW(pm, MF_STRING | (g_presets[i].name == c.preset ? MF_CHECKED : 0), ID_PRESET0 + i, g_presets[i].name.c_str());
     }
     AppendMenuW(m, MF_POPUP, (UINT_PTR)pm, L"Preset");
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    int us = g_updState.load();
-    if (us == UPD_READY) {
-        wchar_t t[96];
-        swprintf(t, 96, L"Restart to finish updating to %ls", g_updVer);
-        AppendMenuW(m, MF_STRING, ID_UPD_RESTART, t);
-    } else if (us == UPD_MANUAL) {
-        wchar_t t[96];
-        swprintf(t, 96, L"%ls is available — open download page", g_updVer);
-        AppendMenuW(m, MF_STRING, ID_UPD_OPEN, t);
-    } else {
-        AppendMenuW(m, MF_STRING | (us == UPD_BUSY ? MF_GRAYED : 0), ID_UPD_CHECK, us == UPD_BUSY ? L"Checking for updates..." : L"Check for updates now");
-    }
-    AppendMenuW(m, MF_STRING | (c.updateCheck ? MF_CHECKED : 0), ID_UPD_AUTO, L"Check for updates automatically");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_EXIT, L"Exit");
 
@@ -2434,18 +2424,6 @@ static void HandleTrayCommand(UINT id) {
         SyncControls();
     } else if (id == ID_SETTINGS) {
         OpenSettings();
-    } else if (id == ID_UPD_CHECK) {
-        g_updManual = true;
-        StartUpdateCheck();
-    } else if (id == ID_UPD_AUTO) {
-        EditCfg([](Config& c) { c.updateCheck = !c.updateCheck; });
-        SaveConfig();
-    } else if (id == ID_UPD_OPEN) {
-        ShellExecuteW(nullptr, L"open", kReleasesPage, nullptr, nullptr, SW_SHOWNORMAL);
-    } else if (id == ID_UPD_RESTART) {
-        SaveConfig();
-        ShellExecuteW(nullptr, L"open", g_exePath, L"/restarted", g_exeDir, SW_SHOWNORMAL);
-        DestroyWindow(g_msgWnd);
     } else if (id == ID_EXIT) {
         SaveConfig();
         DestroyWindow(g_msgWnd);
@@ -2460,7 +2438,7 @@ static void HandleTrayCommand(UINT id) {
 enum {
     IDC_ENABLED = 1001, IDC_COMPARE, IDC_LINEAR, IDC_CLEARTYPE, IDC_SUSPEND, IDC_AUTOSTART,
     IDC_MONITOR, IDC_PRESET, IDC_DELETE, IDC_NAME, IDC_SAVEAS, IDC_KERNEL,
-    IDC_SAVE, IDC_DEFAULTS, IDC_CLOSE, IDC_GPU, IDC_FPSCAP, IDC_OPAQUE, IDC_MOTION, IDC_HDR, IDC_CTCANCEL, IDC_SLIDER0 = 1100,
+    IDC_SAVE, IDC_DEFAULTS, IDC_CLOSE, IDC_GPU, IDC_FPSCAP, IDC_OPAQUE, IDC_MOTION, IDC_HDR, IDC_CTCANCEL, IDC_DEBUG, IDC_SLIDER0 = 1100,
 };
 
 static const int kSliders = 10;  // 0..5: RX RY GX GY BX BY, 6..7: strength X Y, 8..9: luminance shift X Y
@@ -2468,7 +2446,7 @@ static const wchar_t* kSliderNames[kSliders] = {L"Red  X", L"Red  Y", L"Green  X
 
 struct SettingsUI {
     HWND wnd = nullptr, pattern = nullptr;
-    HWND hdrGeneral, chkEnabled, chkCompare, chkLinear, chkCT, lblCT, chkCtCancel, lblCtCancel, chkSuspend, chkAutostart, lblMon, cmbMon;
+    HWND hdrGeneral, chkEnabled, chkDebug, chkCompare, chkLinear, chkCT, lblCT, chkCtCancel, lblCtCancel, chkSuspend, chkAutostart, lblMon, cmbMon;
     HWND hdrPreset, cmbPreset, btnDelete, edtName, btnSaveAs;
     HWND hdrSub, lblSl[kSliders], sl[kSliders], val[kSliders], lblKernel, cmbKernel;
     HWND hdrPerf, lblGpu, cmbGpu, lblFps, cmbFps, chkOpaque, chkMotion, chkHdr;
@@ -2537,6 +2515,7 @@ static void SyncControls() {
     auto chk = [](HWND h, bool v) { SendMessageW(h, BM_SETCHECK, v ? BST_CHECKED : BST_UNCHECKED, 0); };
     chk(g_ui.chkEnabled, c.enabled);
     chk(g_ui.chkCompare, g_bypass);
+    chk(g_ui.chkDebug, g_debugView);
     chk(g_ui.chkLinear, c.linear);
     chk(g_ui.chkCT, c.cleartype);
     chk(g_ui.chkSuspend, c.autoSuspend);
@@ -2624,6 +2603,7 @@ static void Layout() {
     int x = S(14), w = S(kLeftW), y = S(10), rh = S(24);
     Place(g_ui.hdrGeneral, x, y, w, S(20)); y += S(24);
     Place(g_ui.chkEnabled, x, y, w, rh); y += rh;
+    Place(g_ui.chkDebug, x, y, w, rh); y += rh;
     Place(g_ui.chkCompare, x, y, w, rh); y += rh;
     Place(g_ui.chkLinear, x, y, w, rh); y += rh;
     Place(g_ui.chkCT, x, y, w, rh); y += rh;
@@ -2674,7 +2654,7 @@ static void Layout() {
     Place(g_ui.pattern, px, 0, std::max(10, (int)rc.right - px), rc.bottom);
 }
 
-static const int kClientW = 14 + kLeftW + 14 + 720, kClientH = 1065;
+static const int kClientW = 14 + kLeftW + 14 + 720, kClientH = 1089;
 
 static void ResizeForDpi() {
     RECT r{0, 0, S(kClientW), S(kClientH)};
@@ -2685,7 +2665,8 @@ static void ResizeForDpi() {
 static void CreateControls() {
     const DWORD CB = BS_AUTOCHECKBOX | WS_TABSTOP;
     g_ui.hdrGeneral = Mk(L"STATIC", L"General", 0, 0);
-    g_ui.chkEnabled = Mk(L"BUTTON", L"Effect enabled   (Ctrl+Alt+F)", CB, IDC_ENABLED);
+    g_ui.chkEnabled = Mk(L"BUTTON", L"Effect enabled", CB, IDC_ENABLED);
+    g_ui.chkDebug = Mk(L"BUTTON", L"Debug mode: tint corrected pixels (green = ClearType text)", CB, IDC_DEBUG);
     g_ui.chkCompare = Mk(L"BUTTON", L"Compare: temporarily turn the effect off (before/after)", CB, IDC_COMPARE);
     g_ui.chkLinear = Mk(L"BUTTON", L"Process in linear light (recommended)", CB, IDC_LINEAR);
     g_ui.chkCT = Mk(L"BUTTON", L"ClearType-compatible mode (check if ClearType is on)", CB, IDC_CLEARTYPE);
@@ -2754,17 +2735,17 @@ static void OnSaveAs() {
     while (!n.empty() && iswspace(n.back())) n.pop_back();
     while (!n.empty() && iswspace(n.front())) n.erase(n.begin());
     if (n.empty() || n.find_first_of(L"[]=") != std::wstring::npos) {
-        MessageBoxW(g_ui.wnd, L"Enter a valid preset name (the characters [ ] = are not allowed).", L"OLEDTextFix", MB_ICONINFORMATION);
+        MessageBoxW(g_ui.wnd, L"Enter a valid preset name (the characters [ ] = are not allowed).", L"OLEDTextFix-DWM", MB_ICONINFORMATION);
         SetFocus(g_ui.edtName);
         return;
     }
     LoadPresets();
     int idx = FindPreset(n.c_str());
     if (idx >= 0 && g_presets[idx].builtin) {
-        MessageBoxW(g_ui.wnd, L"This name belongs to a built-in preset. Choose another name.", L"OLEDTextFix", MB_ICONINFORMATION);
+        MessageBoxW(g_ui.wnd, L"This name belongs to a built-in preset. Choose another name.", L"OLEDTextFix-DWM", MB_ICONINFORMATION);
         return;
     }
-    if (idx >= 0 && MessageBoxW(g_ui.wnd, L"A preset with this name already exists. Overwrite it?", L"OLEDTextFix", MB_YESNO | MB_ICONQUESTION) != IDYES)
+    if (idx >= 0 && MessageBoxW(g_ui.wnd, L"A preset with this name already exists. Overwrite it?", L"OLEDTextFix-DWM", MB_YESNO | MB_ICONQUESTION) != IDYES)
         return;
     Config c = GetCfg();
     WriteUserPreset(n, c);
@@ -2782,7 +2763,7 @@ static void OnDelete() {
     if (sel <= 0 || sel - 1 >= (int)g_presets.size() || g_presets[sel - 1].builtin) return;
     std::wstring name = g_presets[sel - 1].name;
     std::wstring q = L"Delete preset \"" + name + L"\"?";
-    if (MessageBoxW(g_ui.wnd, q.c_str(), L"OLEDTextFix", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+    if (MessageBoxW(g_ui.wnd, q.c_str(), L"OLEDTextFix-DWM", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
     DeleteUserPreset(name);
     EditCfg([](Config& c) { c.preset[0] = 0; });
     SaveConfig();
@@ -2861,6 +2842,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             switch (id) {
                 case IDC_ENABLED: EditCfg([&](Config& c) { c.enabled = checked(g_ui.chkEnabled); }); break;
                 case IDC_COMPARE: g_bypass = checked(g_ui.chkCompare); Changed(); break;
+                case IDC_DEBUG: g_debugView = checked(g_ui.chkDebug); Changed(); break;
                 case IDC_LINEAR: EditCfg([&](Config& c) { c.linear = checked(g_ui.chkLinear); }); Changed(); break;
                 case IDC_CLEARTYPE:
                     EditCfg([&](Config& c) { c.cleartype = checked(g_ui.chkCT); });
@@ -2971,7 +2953,7 @@ static void OpenSettings() {
     GetMonitorInfoW(mon, &mi);
     // open the window on the target monitor; size is set from the DPI in WM_CREATE
     int x = mi.rcWork.left + 40, y = mi.rcWork.top + 40;
-    g_setWnd = CreateWindowExW(WS_EX_CONTROLPARENT, L"OLEDTextFixSettings", L"OLEDTextFix — Settings", WS_OVERLAPPEDWINDOW, x, y, 800, 600,
+    g_setWnd = CreateWindowExW(WS_EX_CONTROLPARENT, L"OLEDTextFixSettings", L"OLEDTextFix-DWM — Settings", WS_OVERLAPPEDWINDOW, x, y, 800, 600,
                                nullptr, nullptr, g_inst, nullptr);
     if (!g_setWnd) return;
     RECT wr;
@@ -3098,15 +3080,8 @@ static LRESULT CALLBACK MsgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             else if (LOWORD(lp) == WM_LBUTTONUP || LOWORD(lp) == WM_LBUTTONDBLCLK) OpenSettings();
             return 0;
         case WM_COMMAND: HandleTrayCommand(LOWORD(wp)); return 0;
-        case WM_APP_UPDATE: OnUpdateResult((int)wp); return 0;
         case WM_HOTKEY:
-            if (wp == HK_TOGGLE) {
-                EditCfg([](Config& c) { c.enabled = !c.enabled; });
-                SaveConfig();
-                SyncControls();
-            } else if (wp == HK_CAL) {
-                OpenSettings();
-            }
+            if (wp == HK_CAL) OpenSettings();
             return 0;
         case WM_APP_SETRECT: {
             HMONITOR mon = g_targetMon.load();
@@ -3124,13 +3099,8 @@ static LRESULT CALLBACK MsgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_TIMER: {
             if (wp == 3) {  // one-time note about the auto-picked preset
                 KillTimer(g_msgWnd, 3);
-                if (g_autoNote[0]) TrayBalloon(L"OLEDTextFix preset", g_autoNote);
+                if (g_autoNote[0]) TrayBalloon(L"OLEDTextFix-DWM preset", g_autoNote);
                 g_autoNote[0] = 0;
-                return 0;
-            }
-            if (wp == 2) {  // update check: 20 s after start, then every 24 h
-                SetTimer(g_msgWnd, 2, 24 * 60 * 60 * 1000, nullptr);
-                if (GetCfg().updateCheck) StartUpdateCheck();
                 return 0;
             }
             Config c = GetCfg();
@@ -3221,14 +3191,10 @@ static void AutoPickPreset() {
     }
 }
 
-int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     g_inst = inst;
     HANDLE mtx = CreateMutexW(nullptr, TRUE, L"Local\\OLEDTextFix.SingleInstance");
-    if (GetLastError() == ERROR_ALREADY_EXISTS && cmdLine && wcsstr(cmdLine, L"/restarted")) {
-        // started by "Restart to finish updating": wait for the old instance to exit, then take over
-        DWORD w = WaitForSingleObject(mtx, 10000);
-        if (w != WAIT_OBJECT_0 && w != WAIT_ABANDONED) return 0;
-    } else if (GetLastError() == ERROR_ALREADY_EXISTS) {
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
         // if already running, ask it to open the settings window
         if (HWND w = FindWindowW(L"OLEDTextFixMsg", nullptr)) PostMessageW(w, WM_HOTKEY, HK_CAL, 0);
         return 0;
@@ -3245,17 +3211,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     GetModuleFileNameW(nullptr, g_exePath, MAX_PATH);
     wcscpy(g_exeDir, g_exePath);
     if (wchar_t* s = wcsrchr(g_exeDir, L'\\')) *s = 0;
-    swprintf(g_iniPath, MAX_PATH, L"%ls\\OLEDTextFix.ini", g_exeDir);
-    swprintf(g_logPath, MAX_PATH, L"%ls\\OLEDTextFix.log", g_exeDir);
+    swprintf(g_iniPath, MAX_PATH, L"%ls\\OLEDTextFix-DWM.ini", g_exeDir);
+    swprintf(g_logPath, MAX_PATH, L"%ls\\OLEDTextFix-DWM.log", g_exeDir);
     {
         FILE* f = _wfopen(g_logPath, L"w");
         if (f) fclose(f);
     }
-    Log("OLEDTextFix started (v%s)", APP_VERSION);
-    {
-        std::wstring leftovers[] = {std::wstring(g_exePath) + L".old", std::wstring(g_exePath) + L".new"};
-        for (auto& l : leftovers) DeleteFileW(l.c_str());  // from an earlier update
-    }
+    Log("OLEDTextFix-DWM started (v%s)", APP_VERSION);
     // Migrate from the old name (QDTextFix): settings file and "Start with Windows" entry
     {
         // If the old QDTextFix is still running, ask it to exit (it saves its settings first)
@@ -3309,12 +3271,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
     RegisterClassExW(&wc);
 
-    g_msgWnd = CreateWindowExW(0, L"OLEDTextFixMsg", L"OLEDTextFix", 0, 0, 0, 0, 0, nullptr, nullptr, inst, nullptr);
+    g_msgWnd = CreateWindowExW(0, L"OLEDTextFixMsg", L"OLEDTextFix-DWM", 0, 0, 0, 0, 0, nullptr, nullptr, inst, nullptr);
 
     // Overlay window: topmost, click-through, hidden from the taskbar and Alt+Tab
     g_overlay = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE |
                                     WS_EX_NOREDIRECTIONBITMAP,
-                                L"OLEDTextFixOverlay", L"OLEDTextFix Overlay", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, inst, nullptr);
+                                L"OLEDTextFixOverlay", L"OLEDTextFix-DWM Overlay", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, inst, nullptr);
     SetLayeredWindowAttributes(g_overlay, 0, (BYTE)GetCfg().overlayAlpha, LWA_ALPHA);
 
     // Critical: the overlay itself must not be captured, otherwise a feedback loop occurs.
@@ -3323,15 +3285,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
         MessageBoxW(nullptr,
                     L"This application requires Windows 10 version 2004 or later "
                     L"(excluding a window from screen capture).",
-                    L"OLEDTextFix", MB_ICONERROR);
+                    L"OLEDTextFix-DWM", MB_ICONERROR);
         return 1;
     }
 
     TrayAdd();
-    RegisterHotKey(g_msgWnd, HK_TOGGLE, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'F');
     RegisterHotKey(g_msgWnd, HK_CAL, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'C');
     SetTimer(g_msgWnd, 1, 250, nullptr);
-    SetTimer(g_msgWnd, 2, 20000, nullptr);
     if (g_autoNote[0]) SetTimer(g_msgWnd, 3, 8000, nullptr);
 
     HANDLE th = CreateThread(nullptr, 0, RenderThread, nullptr, 0, nullptr);

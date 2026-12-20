@@ -194,12 +194,81 @@ static void TestRefine() {
     CHECK(RefineRects(two, std::vector<unsigned char>(2, 1), tw, th, tile, 250, 150).size() == 2);  // bad mask: unchanged
 }
 
+static void TestInsideMask() {
+    struct R { long left, top, right, bottom; };
+    const int tw = 4, th = 3, tile = 64;
+    std::vector<unsigned char> m(tw * th, 0);
+    m[1 * tw + 1] = m[1 * tw + 2] = 255;  // tiles (1,1) and (2,1) are moving: x 64..191, y 64..127
+    std::vector<R> game = {{70, 70, 180, 120}};
+    CHECK(RectsInsideMask(game, m, tw, th, tile, 256, 192, 2, 2));
+    CHECK(!RectsInsideMask(game, m, tw, th, tile, 256, 192, 8, 2));   // the reach crosses into a still tile
+    std::vector<R> edge = {{64, 64, 192, 128}};                       // exactly the moving tiles
+    CHECK(RectsInsideMask(edge, m, tw, th, tile, 256, 192, 0, 0));
+    CHECK(!RectsInsideMask(edge, m, tw, th, tile, 256, 192, 1, 0));
+    std::vector<R> two = {{70, 70, 80, 80}, {10, 10, 20, 20}};        // one rect in a still tile
+    CHECK(!RectsInsideMask(two, m, tw, th, tile, 256, 192, 0, 0));
+    CHECK(!RectsInsideMask(std::vector<R>{}, m, tw, th, tile, 256, 192, 0, 0));  // nothing changed: not "hidden"
+    CHECK(!RectsInsideMask(game, std::vector<unsigned char>{}, tw, th, tile, 256, 192, 0, 0));  // no mask drawn yet
+    std::fill(m.begin(), m.end(), 255);
+    std::vector<R> all = {{0, 0, 256, 192}};
+    CHECK(RectsInsideMask(all, m, tw, th, tile, 256, 192, 9, 9));     // reach clamped at the screen border
+}
+
+// Largest ClearTypeGate value along a 24-px row of linear pixels shown on a dark background (sRGB-encoded first)
+static float MaxCtGate(const float lin[24][3], bool bgr) {
+    const float bg = 0.07f;
+    float enc[24][3], win[7][3], m = 0;
+    for (int x = 0; x < 24; x++)
+        for (int k = 0; k < 3; k++) enc[x][k] = CtLinToSrgb(bg + (1 - bg) * lin[x][k]);
+    for (int x = 3; x < 21; x++) {
+        for (int i = 0; i < 7; i++) memcpy(win[i], enc[x + i - 3], sizeof win[i]);
+        m = std::max(m, ClearTypeGate(win, bgr));
+    }
+    return m;
+}
+
+static void TestClearTypeGate() {
+    const float white[3] = {1, 1, 1}, orange[3] = {0.8f, 0.3f, 0.05f}, blue[3] = {0.1f, 0.35f, 0.9f};
+    float px[24][3];
+    float ct[4];
+    // ClearType text in white and in colour, RGB and BGR: detected (the 1/3 px ClearType shift is taken off)
+    for (int bgr = 0; bgr < 2; bgr++) {
+        MakeText(px, 30.0f, 6.0f, white, bgr != 0);   ct[0] = MaxCtGate(px, bgr != 0);
+        MakeText(px, 30.0f, 6.0f, orange, bgr != 0);  ct[1] = MaxCtGate(px, bgr != 0);
+        MakeText(px, 31.0f, 4.0f, blue, bgr != 0);    ct[2] = MaxCtGate(px, bgr != 0);
+        printf("  ClearTypeGate %s: white %.2f, orange %.2f, blue %.2f\n", bgr ? "BGR" : "RGB", ct[0], ct[1], ct[2]);
+        CHECK(ct[0] > 0.5f && ct[1] > 0.5f && ct[2] > 0.5f);
+    }
+    // greyscale-antialiased text (same coverage in all channels): not ClearType
+    for (int x = 0; x < 24; x++) {
+        float c = std::min(std::max(std::min(x + 1 - 10.3f, 12.4f - x), 0.0f), 1.0f);
+        px[x][0] = px[x][1] = px[x][2] = c;
+    }
+    ct[3] = MaxCtGate(px, false);
+    CHECK(ct[3] < 0.1f);
+    // icon-like coloured blocks and edges, 1-px coloured checkerboard, photo-like texture: not ClearType
+    float icon[24][3], board[24][3], photo[24][3];
+    for (int x = 0; x < 24; x++) {
+        const float* c = x < 8 ? orange : x < 15 ? blue : white;
+        for (int k = 0; k < 3; k++) icon[x][k] = (x % 8 == 0) ? 0.5f * c[k] : c[k];
+        bool a = x % 2 == 0;
+        board[x][0] = a ? 0.9f : 0.0f; board[x][1] = 0.05f; board[x][2] = a ? 0.0f : 0.9f;
+        photo[x][0] = 0.4f + 0.25f * sinf(1.7f * x); photo[x][1] = 0.35f + 0.2f * sinf(2.3f * x + 1); photo[x][2] = 0.3f + 0.25f * sinf(0.9f * x + 2);
+    }
+    float gi = MaxCtGate(icon, false), gb = MaxCtGate(board, false), gp = MaxCtGate(photo, false);
+    printf("  ClearTypeGate non-ClearType: greyscale text %.2f, icon %.2f, checkerboard %.2f, photo %.2f\n", ct[3], gi, gb, gp);
+    CHECK(gb < 0.1f && gp < 0.1f);
+    CHECK(gi < 0.25f);  // a hard coloured edge can partly fire it (on a real screenshot: 0.03% of icon pixels)
+}
+
 int main() {
     TestKernels();
     TestVersions();
     TestWoledNames();
     TestGate();
     TestRefine();
+    TestInsideMask();
+    TestClearTypeGate();
     printf("%d checks, %d failed\n", g_n, g_fail);
     return g_fail ? 1 : 0;
 }

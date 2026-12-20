@@ -1,8 +1,20 @@
-# OLEDTextFix
+# OLEDTextFix-DWM
 
-[![build](https://github.com/oguz463/OLEDTextFix/actions/workflows/build.yml/badge.svg)](https://github.com/oguz463/OLEDTextFix/actions/workflows/build.yml)
+A fork of [OLEDTextFix](https://github.com/oguz463/OLEDTextFix). What it changes:
 
-OLEDTextFix reduces the colour fringing around text on OLED monitors on Windows. It works on the
+- **Transparent where unchanged:** the overlay draws only the pixels the correction changes. Everywhere else the
+  live desktop shows through with no latency, so moving content no longer ghosts (8-bit SDR desktops).
+  [Details](#transparent-where-unchanged-oledtextfix-dwm)
+- **ClearType detected per pixel:** ClearType-compatible mode removes ClearType's shift only on ClearType text, so
+  icons, photos and greyscale text get the full correction. [Details](#cleartype-pixels-are-detected-one-by-one-oledtextfix-dwm)
+
+Despite the name, it uses only public Windows APIs: nothing is injected into `dwm.exe` or any other process.
+
+> [!WARNING]
+> **Do not use this fork with HDR.** It is tested only on SDR desktops; with HDR or Auto Color Management turned on
+> it may not work correctly. Use the [original OLEDTextFix](https://github.com/oguz463/OLEDTextFix) for HDR.
+
+OLEDTextFix-DWM reduces the colour fringing around text on OLED monitors on Windows. It works on the
 final desktop image, so it applies to every application.
 
 - **QD-OLED** (Samsung Display, triangle subpixels): presets measured from macro photos for every
@@ -12,15 +24,15 @@ final desktop image, so it applies to every application.
 - **RGB-stripe OLED** (2026 "V-Stripe" QD-OLED and Tandem RGB WOLED): already matches what Windows
   expects, so no correction is needed.
 
-> **Experimental.** If anything goes wrong, `Ctrl+Alt+F` turns the effect off instantly. Please
+> **Experimental.** If anything goes wrong, untick **Effect enabled** in Settings (or **Enabled** in the tray menu) to turn the effect off. Please
 > report problems in [Issues](https://github.com/oguz463/OLEDTextFix/issues) and attach
-> `OLEDTextFix.log`.
+> `OLEDTextFix-DWM.log`.
 
 ## Download
 
-Get the latest build from [Releases](https://github.com/oguz463/OLEDTextFix/releases), extract the
-zip and run `OLEDTextFix.exe`. Releases are built automatically by GitHub Actions from this
-repository. The executable is not code-signed, so Windows SmartScreen may show a warning the first
+This fork has no published releases yet (the upstream [Releases](https://github.com/oguz463/OLEDTextFix/releases)
+contain the original OLEDTextFix): build it as described in [Building from source](#building-from-source) and run
+`OLEDTextFix-DWM.exe`. Once the fork is pushed to GitHub, its Actions workflow builds and publishes releases. The executable is not code-signed, so Windows SmartScreen may show a warning the first
 time; choose "More info" → "Run anyway", or right-click the file → Properties → **Unblock**.
 
 Requirements: Windows 10 version 2004 or later, or Windows 11; a DirectX 11 GPU. HDR is
@@ -38,17 +50,44 @@ panels arrange their subpixels differently:
 
 ## How it works
 
-OLEDTextFix does not hook text rendering like MacType. Instead it:
+OLEDTextFix-DWM does not hook text rendering like MacType. Instead it:
 
 1. captures the monitor with **DXGI Desktop Duplication**;
 2. resamples each colour channel on the GPU at **that colour's physical subpixel position**;
 3. shows the result in a click-through, topmost overlay that is excluded from screenshots and
-   screen recordings.
+   screen recordings. The overlay is transparent wherever the correction changes nothing (see below).
+
+### Transparent where unchanged (OLEDTextFix-DWM)
+
+Any capture API (Desktop Duplication, Windows.Graphics.Capture) hands out a frame only after DWM has composed it,
+so a corrected image built from it reaches the screen at least one refresh later. The original overlay was opaque:
+while something moved, it covered the live desktop with the previous frame, which showed as ghosting and smearing
+until "Show moving regions without latency" noticed the motion (3 changed frames) and made those tiles transparent.
+
+OLEDTextFix-DWM draws only the pixels the correction changes by more than 2 steps (opaque) and leaves every other
+pixel fully transparent, so:
+
+- **Still content** looks the same as before: the correction quality is unchanged.
+- **Flat areas, image noise and pixels that need no correction** (and everything while the effect is off) show the
+  live desktop with no latency. Moving content is hidden by the motion tiles, as before.
+- When the GPU is busy (a game, a local AI model), the change check is not waited for: the update is drawn at once
+  and the check only decides motion when it arrives. Waiting for it delayed every update by 10+ ms.
+
+Partially transparent "residual" pixels (`c + (1 − a) · desktop`), which would leave even less of the previous frame
+on moving content, were tried and dropped: on real hardware they visibly changed whole images, also when shown through
+a DirectComposition surface. Only alpha 0 and 1 look the same in every blend path.
+
+It applies to 8-bit SDR desktops. HDR / Auto Color Management (scRGB) and 10-bit desktops keep the opaque overlay
+for now.
+
+Removing the remaining one-refresh offset completely would mean changing DWM's own frame before it is presented.
+No public Windows API allows that (the Magnification API only takes a colour matrix or a whole-screen scale), so it
+would need code inside `dwm.exe`, which this fork deliberately does not do.
 
 ## Quick start
 
-1. Put `OLEDTextFix.exe` in a permanent folder (e.g. `C:\Tools\OLEDTextFix\`). Its settings
-   (`OLEDTextFix.ini`) and log (`OLEDTextFix.log`) are written there.
+1. Put `OLEDTextFix-DWM.exe` in a permanent folder (e.g. `C:\Tools\OLEDTextFix-DWM\`). Its settings
+   (`OLEDTextFix-DWM.ini`) and log (`OLEDTextFix-DWM.log`) are written there.
 2. Run it. On first run it picks a preset from the monitor's resolution, refresh rate, size and
    manufacturer, and opens the **Settings** window.
 3. Check that the chosen preset matches your panel (see [Presets](#presets)) and compare with the
@@ -61,7 +100,10 @@ Later, open Settings by clicking the tray icon or pressing `Ctrl+Alt+C`.
 Settings are on the left and a **live test pattern** is on the right (dark and light backgrounds,
 grayscale and ClearType text), showing the corrected image as you move the sliders.
 
-- **Effect enabled** (`Ctrl+Alt+F`) and **Compare** (temporarily off, for before/after).
+- **Effect enabled** and **Compare** (temporarily off, for before/after).
+- **Debug mode** (not saved): tints every pixel the correction changes, green where it was detected as ClearType
+  text and magenta elsewhere. Untinted pixels are left as they are: flat areas, pixels that need (almost) no
+  correction, and regions shown uncorrected while they move.
 - **Process in linear light**: the physically correct method; keep it on.
 - **ClearType-compatible mode**: see [ClearType](#cleartype). The line underneath shows the
   current Windows ClearType setting.
@@ -74,7 +116,7 @@ grayscale and ClearType text), showing the corrected image as you move the slide
 - **Strength** (1.00 = full correction) and **Filter** (see [Filters](#filters)).
 - Performance options at the bottom (see [Performance](#performance)).
 
-Your own presets are stored as `[Preset:Name]` sections in `OLEDTextFix.ini`, so the file can be
+Your own presets are stored as `[Preset:Name]` sections in `OLEDTextFix-DWM.ini`, so the file can be
 copied to another computer.
 
 ### Fine-tuning
@@ -179,6 +221,18 @@ sharper text), and modern Windows UI always uses grayscale anyway. To switch, se
 [Better ClearType Tuner](https://github.com/bp2008/BetterCleartypeTuner) and turn compatible mode
 off.
 
+### ClearType pixels are detected one by one (OLEDTextFix-DWM)
+
+ClearType-compatible mode takes off the 1/3 px shift that ClearType already gave red and blue. In the original app
+this was taken off everywhere, so icons, photos and greyscale-antialiased text (most modern Windows UI) got red
+shifted the wrong way and blue hardly at all, which showed as colour edges on non-text elements. Now the shader
+checks every pixel: each colour channel is normalised to its own range over a 7-pixel row (so text of any colour
+looks like white text), and the pixel counts as ClearType when the colour fringes cancel along the row, the row has
+text-like contrast and the signal at subpixel rate is smooth. Only those pixels get the ClearType-compatible shift;
+all others get the full correction for the panel. On a real 4K screenshot: ClearType text was detected on both dark
+and light backgrounds, photos 0 pixels, icons 0.03% of pixels. Very wide strokes (large bold headings) can be missed
+at one edge, where they get the normal correction.
+
 ## WOLED notes
 
 On WOLED panels the white subpixel is driven by the panel itself from the incoming RGB value.
@@ -234,7 +288,7 @@ neighbourhood has text-like brightness contrast, and the signal at subpixel rate
 touched pixel keeps its exact brightness and loses its colour. Coloured text (links, syntax
 highlighting), icons, photos and video are left alone.
 
-- It is **on by default** (settings you already saved keep their value), only acts with a WOLED preset and 8-bit desktop capture, and does nothing
+- It is **off by default** (settings you already saved keep their value), only acts with a WOLED preset and 8-bit desktop capture, and does nothing
   when Windows ClearType is off (the status line under the checkbox says which). It does not apply
   to QD-OLED: ClearType's red/blue placement already matches that layout, so removing the colour
   gives no gain there and softens text.
@@ -248,7 +302,7 @@ highlighting), icons, photos and video are left alone.
   66 MB at 4K). Run `python3 tools/ct_gate_report.py screenshot.png` on a lossless Win+PrtScn
   capture to see how many pixels it would change.
 - Grayscale text everywhere is still better where it is available, because it is also crisper.
-- The thresholds can be changed in `OLEDTextFix.ini` (`[Filter]`, keys starting with `CTCancel`).
+- The thresholds can be changed in `OLEDTextFix-DWM.ini` (`[Filter]`, keys starting with `CTCancel`).
 
 ## Performance
 
@@ -280,7 +334,7 @@ count is high while nothing visibly changes, something on the desktop (an animat
 cursor, a video) keeps updating the screen; every update is processed. If all counts are 0
 and power is still higher, the GPU may be keeping its memory clock up because of the fullscreen
 overlay; try toggling "Fully opaque overlay" or another Processing GPU, and report the result with
-`OLEDTextFix.log`.
+`OLEDTextFix-DWM.log`.
 
 ### HDR and Auto Color Management
 
@@ -300,32 +354,15 @@ format (scRGB) instead of 8-bit.
 
 ## Shortcuts
 
-- `Ctrl+Alt+F`: toggle the effect. Press this first if anything goes wrong.
 - `Ctrl+Alt+C`: open Settings.
 - Tray icon: click for Settings; right-click lists the presets.
-
-## Updates
-
-About 20 seconds after start, and then once a day, the app asks GitHub for the latest release. If it
-is newer, the app downloads `OLEDTextFix.exe` and its `.sha256` from that release over HTTPS,
-verifies the hash, and replaces its own exe (the old copy is kept as `OLEDTextFix.exe.old` until the
-next start). A notification appears; choose **Restart to finish updating** in the tray menu to use
-the new version. Your settings are kept.
-
-- The tray menu has **Check for updates now** and **Check for updates automatically** (on by
-  default; stored as `CheckForUpdates` in the INI). Nothing else is sent: the only requests are to
-  `api.github.com` and `github.com`.
-- If the exe sits in a folder you cannot write to (for example `Program Files`), the menu shows a link
-  to the download page instead.
-- The hash comes from the same release as the exe, so it catches corrupted downloads, not a
-  compromised release.
 
 ## Known limitations
 
 - **HDR is experimental** and off by default; with it off the app pauses while HDR is on.
-- The corrected image is about **one frame behind** (~4 ms at 240 Hz) while the cursor is not, so
-  a dragged window can feel slightly heavy. "Show moving regions without latency" removes this
-  wherever something is moving.
+- The correction is computed from a frame that is about **one refresh old** (~4 ms at 240 Hz). Pixels the
+  correction changes (mostly text edges) show that older frame until the motion tiles hide them (3 changed frames,
+  about 12 ms at 240 Hz); everything else is live (opaque overlay with HDR / 10-bit desktops: the whole frame).
 - Works best with a **dark theme**: in simulation fringing drops by about 55–70% on dark
   backgrounds and 15–20% on light ones.
 - The Start menu, taskbar and notifications sometimes stay above the overlay and are shown
@@ -351,8 +388,8 @@ subpixel. Please share your measurements in [Issues](https://github.com/oguz463/
 
 - **Flicker:** turn "Fully opaque overlay" off (some drivers flicker when Windows moves the overlay
   to a hardware plane), set Processing GPU to Automatic and Frame cap to Unlimited. The "Overlay
-  hidden" and "Fullscreen pause" lines in `OLEDTextFix.log` show why the overlay was hidden.
-- **The effect turns itself off and on every few seconds:** `OLEDTextFix.log` says which of three
+  hidden" and "Fullscreen pause" lines in `OLEDTextFix-DWM.log` show why the overlay was hidden.
+- **The effect turns itself off and on every few seconds:** `OLEDTextFix-DWM.log` says which of three
   causes it is. "Overlay hidden" / "Overlay shown again" lines: the overlay was hidden (the reason is
   on the line). "Fullscreen pause: ON/off" lines: a window was taken for a fullscreen app (the
   window class is on the line). "Motion: ... tiles are changing" lines: something kept updating the
@@ -365,7 +402,7 @@ subpixel. Please share your measurements in [Issues](https://github.com/oguz463/
   LG the first-run auto-pick cannot tell WOLED from QD-OLED, so it may have chosen a QD-OLED preset
   (the app shows a notification with the choice). Select the matching WOLED preset by hand; WOLED
   corrections are mild (strength 0.20), so toggle **Compare** and look closely.
-- **Screen looks frozen or wrong:** press `Ctrl+Alt+F` and check `OLEDTextFix.log`.
+- **Screen looks frozen or wrong:** untick **Enabled** in the tray menu and check `OLEDTextFix-DWM.log`.
 - **Image gets progressively blurrier:** the overlay is capturing itself; this happens on Windows
   older than 10 version 2004.
 - **High frame counts while the screen is static:** please report it; some drivers report the

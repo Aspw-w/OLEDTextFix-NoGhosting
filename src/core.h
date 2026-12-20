@@ -140,3 +140,63 @@ static inline std::vector<Rect> RefineRects(const std::vector<Rect>& rects, cons
     }
     return out;
 }
+
+// True when every rect, grown by the filter reach (rx, ry pixels), lies only in tiles that are non-zero in `moving`
+// (tw x th, row-major). The overlay draws those tiles fully transparent, so such a change cannot alter any pixel it
+// shows: no draw and no present are needed (a windowed game then costs a copy per frame instead of a full pass).
+template <class Rect>
+static inline bool RectsInsideMask(const std::vector<Rect>& rects, const std::vector<unsigned char>& moving, int tw, int th,
+                                   int tile, long w, long h, int rx, int ry) {
+    if (rects.empty() || tw <= 0 || th <= 0 || (int)moving.size() < tw * th) return false;
+    for (const Rect& r : rects) {
+        long x0 = std::max<long>(r.left - rx, 0), y0 = std::max<long>(r.top - ry, 0);
+        long x1 = std::min<long>(r.right + rx, w), y1 = std::min<long>(r.bottom + ry, h);
+        for (long ty = y0 / tile; ty <= (y1 - 1) / tile && ty < th; ty++)
+            for (long tx = x0 / tile; tx <= (x1 - 1) / tile && tx < tw; tx++)
+                if (!moving[(size_t)ty * tw + tx]) return false;
+    }
+    return true;
+}
+
+// CPU reference of ClearTypeGate in kShader: was the centre pixel v[3] of a 7-px row (sRGB-encoded) drawn by
+// ClearType? Each channel is normalised to its own range (text of any colour then looks like white on black) before
+// the tests of CtGate: fringes cancel along the row, text-like contrast, smooth 3x-rate subpixel signal.
+static inline float ClearTypeGate(const float v[7][3], bool bgr) {
+    float lo[3] = {1e9f, 1e9f, 1e9f}, hi[3] = {-1e9f, -1e9f, -1e9f}, ylo = 1e9f, yhi = -1e9f;
+    for (int i = 0; i < 7; i++) {
+        for (int k = 0; k < 3; k++) { lo[k] = std::min(lo[k], v[i][k]); hi[k] = std::max(hi[k], v[i][k]); }
+        float y = 0.2126f * v[i][0] + 0.7152f * v[i][1] + 0.0722f * v[i][2];
+        ylo = std::min(ylo, y);
+        yhi = std::max(yhi, y);
+    }
+    bool has[3];
+    int nh = 0;
+    for (int k = 0; k < 3; k++) nh += (has[k] = hi[k] - lo[k] > 0.08f);
+    if (!nh) return 0.0f;
+    float n[7][3], Cm[3] = {0, 0, 0}, A = 0;
+    for (int i = 0; i < 7; i++) {
+        float sum = 0;
+        for (int k = 0; k < 3; k++) sum += has[k] ? (v[i][k] - lo[k]) / (hi[k] - lo[k]) : 0.0f;
+        for (int k = 0; k < 3; k++) n[i][k] = has[k] ? (v[i][k] - lo[k]) / (hi[k] - lo[k]) : sum / nh;
+        float avg = (n[i][0] + n[i][1] + n[i][2]) / 3.0f, l2 = 0;
+        for (int k = 0; k < 3; k++) { float c = n[i][k] - avg; Cm[k] += c; l2 += c * c; }
+        A += sqrtf(l2);
+    }
+    for (float& c : Cm) c /= 7.0f;
+    A /= 7.0f;
+    float g = (1.0f - CtSmoothstep(0.5f, 0.8f, sqrtf(Cm[0] * Cm[0] + Cm[1] * Cm[1] + Cm[2] * Cm[2]) / (A + 1e-3f))) *
+              CtSmoothstep(0.02f, 0.06f, A) * CtSmoothstep(0.10f, 0.25f, yhi - ylo);
+    if (g > 0.0f) {
+        float e[5][3];
+        for (int i = 0; i < 5; i++)
+            for (int k = 0; k < 3; k++) e[i][k] = n[i + 1][bgr ? 2 - k : k];
+        float sg[11] = {e[0][2], e[1][0], e[1][1], e[1][2], e[2][0], e[2][1], e[2][2], e[3][0], e[3][1], e[3][2], e[4][0]};
+        float D1 = 0, D2 = 0;
+        for (int k = 1; k <= 9; k++) {
+            D1 += fabsf(sg[k] - sg[k - 1]);
+            D2 += fabsf(sg[k + 1] - 2.0f * sg[k] + sg[k - 1]);
+        }
+        g *= 1.0f - CtSmoothstep(1.0f, 1.3f, D2 / (D1 + 3e-3f));
+    }
+    return g;
+}
