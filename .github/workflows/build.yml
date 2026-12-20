@@ -1,6 +1,6 @@
 name: build
 
-# Builds OLEDTextFix-DWM.exe with MinGW-w64 on every push / pull request.
+# Builds OLEDTextFix-NoGhosting.exe with MinGW-w64 on every push / pull request.
 # A release is published automatically when:
 #   - a v* tag is pushed, or
 #   - main is pushed (or the workflow is run manually on main) and no release exists yet
@@ -43,14 +43,14 @@ jobs:
       - name: Package
         shell: bash
         run: |
-          mkdir -p dist/OLEDTextFix-DWM
-          cp OLEDTextFix-DWM.exe README.md LICENSE dist/OLEDTextFix-DWM/
-          (cd dist && zip -r "OLEDTextFix-DWM-$TAG.zip" OLEDTextFix-DWM)
-          echo "ZIP=dist/OLEDTextFix-DWM-$TAG.zip" >> "$GITHUB_ENV"
+          mkdir -p dist/OLEDTextFix-NoGhosting
+          cp OLEDTextFix-NoGhosting.exe README.md LICENSE dist/OLEDTextFix-NoGhosting/
+          (cd dist && zip -r "OLEDTextFix-NoGhosting-$TAG.zip" OLEDTextFix-NoGhosting)
+          echo "ZIP=dist/OLEDTextFix-NoGhosting-$TAG.zip" >> "$GITHUB_ENV"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: OLEDTextFix-DWM-${{ env.TAG }}
+          name: OLEDTextFix-NoGhosting-${{ env.TAG }}
           path: ${{ env.ZIP }}
 
       - name: Check whether the release already exists
@@ -72,7 +72,7 @@ jobs:
         with:
           tag_name: ${{ env.TAG }}
           target_commitish: ${{ github.sha }}
-          name: OLEDTextFix-DWM ${{ env.TAG }}
+          name: OLEDTextFix-NoGhosting ${{ env.TAG }}
           files: |
             ${{ env.ZIP }}
           generate_release_notes: true

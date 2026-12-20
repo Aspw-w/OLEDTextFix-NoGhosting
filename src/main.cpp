@@ -1,4 +1,4 @@
-// OLEDTextFix-DWM (fork of OLEDTextFix, formerly QDTextFix) — colour fringing reducer for OLED subpixel layouts:
+// OLEDTextFix-NoGhosting (fork of OLEDTextFix, formerly QDTextFix) — colour fringing reducer for OLED subpixel layouts:
 // tuned for QD-OLED triangle (triad) panels, with presets for LG WOLED (RWBG / RGWB)
 //
 // How it works:
@@ -144,7 +144,7 @@ struct Config {
     int motionSettleMs = 250;  // re-apply the correction this long after motion stops
     int hdr = 0;               // experimental: process HDR (scRGB) desktops instead of pausing
     int overlayTest = OTF_TEST_DEFAULT;      // [Debug] OverlayTest=1: paint the left third of the overlay magenta (is the overlay visible at all?)
-    int diag = OTF_DIAG_DEFAULT;  // write latency / timing statistics to OLEDTextFix-DWM.log once per second
+    int diag = OTF_DIAG_DEFAULT;  // write latency / timing statistics to OLEDTextFix-NoGhosting.log once per second
     // Experimental (WOLED only): remove the colour ClearType adds to grey text before the subpixel correction.
     int ctCancel = 0;          // 1 = on (acts only with a WOLED preset and 8-bit capture)
     bool woled = false;        // the active preset is a WOLED layout (set by ApplyPreset / LoadConfig)
@@ -2231,7 +2231,7 @@ static bool IsFullscreenAppOnTarget() {
 // ---------------------------------------------------------------- autostart
 
 static const wchar_t* kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-static const wchar_t* kAppName = L"OLEDTextFix-DWM";
+static const wchar_t* kAppName = L"OLEDTextFix-NoGhosting";
 
 static bool AutostartEnabled() {
     HKEY k;
@@ -2304,7 +2304,7 @@ static const wchar_t* StatusText() {
         case ST_ACM: return L"Auto Color Management is on — paused (turn it off in Windows display settings)";
         case ST_FORMAT: return L"Unsupported desktop colour format — paused (see log)";
         case ST_WAITING: return L"Waiting for capture";
-        case ST_ERROR: return L"Error — see OLEDTextFix-DWM.log";
+        case ST_ERROR: return L"Error — see OLEDTextFix-NoGhosting.log";
         default: return L"Starting";
     }
 }
@@ -2314,7 +2314,7 @@ static void TrayAdd(bool modify = false) {
     // (issue #3: a burst every 2 s). The periodic refresh therefore only acts when the tooltip text changed.
     static wchar_t lastTip[128] = L"";
     wchar_t tip[128];
-    swprintf(tip, 128, L"OLEDTextFix-DWM — %ls", StatusText());
+    swprintf(tip, 128, L"OLEDTextFix-NoGhosting — %ls", StatusText());
     if (modify && !wcscmp(tip, lastTip)) return;
     wcscpy(lastTip, tip);
     NOTIFYICONDATAW n{};
@@ -2735,17 +2735,17 @@ static void OnSaveAs() {
     while (!n.empty() && iswspace(n.back())) n.pop_back();
     while (!n.empty() && iswspace(n.front())) n.erase(n.begin());
     if (n.empty() || n.find_first_of(L"[]=") != std::wstring::npos) {
-        MessageBoxW(g_ui.wnd, L"Enter a valid preset name (the characters [ ] = are not allowed).", L"OLEDTextFix-DWM", MB_ICONINFORMATION);
+        MessageBoxW(g_ui.wnd, L"Enter a valid preset name (the characters [ ] = are not allowed).", L"OLEDTextFix-NoGhosting", MB_ICONINFORMATION);
         SetFocus(g_ui.edtName);
         return;
     }
     LoadPresets();
     int idx = FindPreset(n.c_str());
     if (idx >= 0 && g_presets[idx].builtin) {
-        MessageBoxW(g_ui.wnd, L"This name belongs to a built-in preset. Choose another name.", L"OLEDTextFix-DWM", MB_ICONINFORMATION);
+        MessageBoxW(g_ui.wnd, L"This name belongs to a built-in preset. Choose another name.", L"OLEDTextFix-NoGhosting", MB_ICONINFORMATION);
         return;
     }
-    if (idx >= 0 && MessageBoxW(g_ui.wnd, L"A preset with this name already exists. Overwrite it?", L"OLEDTextFix-DWM", MB_YESNO | MB_ICONQUESTION) != IDYES)
+    if (idx >= 0 && MessageBoxW(g_ui.wnd, L"A preset with this name already exists. Overwrite it?", L"OLEDTextFix-NoGhosting", MB_YESNO | MB_ICONQUESTION) != IDYES)
         return;
     Config c = GetCfg();
     WriteUserPreset(n, c);
@@ -2763,7 +2763,7 @@ static void OnDelete() {
     if (sel <= 0 || sel - 1 >= (int)g_presets.size() || g_presets[sel - 1].builtin) return;
     std::wstring name = g_presets[sel - 1].name;
     std::wstring q = L"Delete preset \"" + name + L"\"?";
-    if (MessageBoxW(g_ui.wnd, q.c_str(), L"OLEDTextFix-DWM", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+    if (MessageBoxW(g_ui.wnd, q.c_str(), L"OLEDTextFix-NoGhosting", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
     DeleteUserPreset(name);
     EditCfg([](Config& c) { c.preset[0] = 0; });
     SaveConfig();
@@ -2953,7 +2953,7 @@ static void OpenSettings() {
     GetMonitorInfoW(mon, &mi);
     // open the window on the target monitor; size is set from the DPI in WM_CREATE
     int x = mi.rcWork.left + 40, y = mi.rcWork.top + 40;
-    g_setWnd = CreateWindowExW(WS_EX_CONTROLPARENT, L"OLEDTextFixSettings", L"OLEDTextFix-DWM — Settings", WS_OVERLAPPEDWINDOW, x, y, 800, 600,
+    g_setWnd = CreateWindowExW(WS_EX_CONTROLPARENT, L"OLEDTextFixSettings", L"OLEDTextFix-NoGhosting — Settings", WS_OVERLAPPEDWINDOW, x, y, 800, 600,
                                nullptr, nullptr, g_inst, nullptr);
     if (!g_setWnd) return;
     RECT wr;
@@ -3099,7 +3099,7 @@ static LRESULT CALLBACK MsgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_TIMER: {
             if (wp == 3) {  // one-time note about the auto-picked preset
                 KillTimer(g_msgWnd, 3);
-                if (g_autoNote[0]) TrayBalloon(L"OLEDTextFix-DWM preset", g_autoNote);
+                if (g_autoNote[0]) TrayBalloon(L"OLEDTextFix-NoGhosting preset", g_autoNote);
                 g_autoNote[0] = 0;
                 return 0;
             }
@@ -3211,13 +3211,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     GetModuleFileNameW(nullptr, g_exePath, MAX_PATH);
     wcscpy(g_exeDir, g_exePath);
     if (wchar_t* s = wcsrchr(g_exeDir, L'\\')) *s = 0;
-    swprintf(g_iniPath, MAX_PATH, L"%ls\\OLEDTextFix-DWM.ini", g_exeDir);
-    swprintf(g_logPath, MAX_PATH, L"%ls\\OLEDTextFix-DWM.log", g_exeDir);
+    swprintf(g_iniPath, MAX_PATH, L"%ls\\OLEDTextFix-NoGhosting.ini", g_exeDir);
+    swprintf(g_logPath, MAX_PATH, L"%ls\\OLEDTextFix-NoGhosting.log", g_exeDir);
     {
         FILE* f = _wfopen(g_logPath, L"w");
         if (f) fclose(f);
     }
-    Log("OLEDTextFix-DWM started (v%s)", APP_VERSION);
+    Log("OLEDTextFix-NoGhosting started (v%s)", APP_VERSION);
     // Migrate from the old name (QDTextFix): settings file and "Start with Windows" entry
     {
         // If the old QDTextFix is still running, ask it to exit (it saves its settings first)
@@ -3271,12 +3271,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
     RegisterClassExW(&wc);
 
-    g_msgWnd = CreateWindowExW(0, L"OLEDTextFixMsg", L"OLEDTextFix-DWM", 0, 0, 0, 0, 0, nullptr, nullptr, inst, nullptr);
+    g_msgWnd = CreateWindowExW(0, L"OLEDTextFixMsg", L"OLEDTextFix-NoGhosting", 0, 0, 0, 0, 0, nullptr, nullptr, inst, nullptr);
 
     // Overlay window: topmost, click-through, hidden from the taskbar and Alt+Tab
     g_overlay = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE |
                                     WS_EX_NOREDIRECTIONBITMAP,
-                                L"OLEDTextFixOverlay", L"OLEDTextFix-DWM Overlay", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, inst, nullptr);
+                                L"OLEDTextFixOverlay", L"OLEDTextFix-NoGhosting Overlay", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, inst, nullptr);
     SetLayeredWindowAttributes(g_overlay, 0, (BYTE)GetCfg().overlayAlpha, LWA_ALPHA);
 
     // Critical: the overlay itself must not be captured, otherwise a feedback loop occurs.
@@ -3285,7 +3285,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         MessageBoxW(nullptr,
                     L"This application requires Windows 10 version 2004 or later "
                     L"(excluding a window from screen capture).",
-                    L"OLEDTextFix-DWM", MB_ICONERROR);
+                    L"OLEDTextFix-NoGhosting", MB_ICONERROR);
         return 1;
     }
 
