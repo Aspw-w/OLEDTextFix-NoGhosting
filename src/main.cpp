@@ -1211,18 +1211,6 @@ struct Renderer {
         return SUCCEEDED(hr);
     }
 
-    // A busy GPU (a game, a local AI model) runs its queued work first, and our copies and draws wait behind it.
-    // Our work per update is short, so it is put ahead. Drivers may ignore it (e.g. with hardware-accelerated GPU
-    // scheduling); the log shows the priority in effect.
-    static void RaiseGpuPriority(const Com<ID3D11Device>& d, const char* which) {
-        Com<IDXGIDevice> x;
-        if (!d || FAILED(d.as(x))) return;
-        HRESULT hr = x->SetGPUThreadPriority(7);  // 7 = highest (range -7 .. 7)
-        INT now = 0;
-        x->GetGPUThreadPriority(&now);
-        Log("GPU priority (%s GPU): %d%s", which, now, FAILED(hr) ? " (could not be raised)" : "");
-    }
-
     bool Init() {
         Config cfg = GetCfg();
         auto outs = EnumOutputs();
@@ -1280,8 +1268,8 @@ struct Renderer {
             cdev.as(dev);
             cctx.as(ctx);
         }
-        RaiseGpuPriority(cdev, "monitor");
-        if (cross) RaiseGpuPriority(dev, "processing");
+        // No raised GPU priority (IDXGIDevice::SetGPUThreadPriority) or MMCSS thread: tried, and with a windowed game
+        // every game frame's copy and change check then went ahead of the game's own work: game FPS dropped a lot.
 
         if (!CompileShaders()) return false;
         {
@@ -2515,28 +2503,8 @@ struct Renderer {
 
 static DWORD WINAPI RenderThread(void*) {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    // MMCSS "Capture" task: while the CPU is busy (a game, a build) this thread still runs promptly when a desktop
-    // frame arrives. The service limits such threads itself (they cannot starve the system). Without it: a plain boost.
-    typedef HANDLE(WINAPI * PFN_AvSet)(LPCWSTR, LPDWORD);
-    typedef BOOL(WINAPI * PFN_AvRevert)(HANDLE);
-    HMODULE avrt = LoadLibraryW(L"avrt.dll");
-    auto avSet = avrt ? (PFN_AvSet)(void*)GetProcAddress(avrt, "AvSetMmThreadCharacteristicsW") : nullptr;
-    auto avRevert = avrt ? (PFN_AvRevert)(void*)GetProcAddress(avrt, "AvRevertMmThreadCharacteristics") : nullptr;
-    DWORD task = 0;
-    HANDLE mm = avSet ? avSet(L"Capture", &task) : nullptr;
-    if (mm) {
-        Log("Render thread: MMCSS \"Capture\"");
-    } else {
-        DWORD err = GetLastError();
-        BOOL ok = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-        Log("Render thread: MMCSS unavailable (%lu), priority above normal%s", err, ok ? "" : " could not be set either");
-    }
-    {
-        Renderer r;
-        r.Loop();
-    }
-    if (mm && avRevert) avRevert(mm);
-    if (avrt) FreeLibrary(avrt);
+    Renderer r;
+    r.Loop();
     CoUninitialize();
     return 0;
 }

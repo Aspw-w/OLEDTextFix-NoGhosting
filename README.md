@@ -339,8 +339,6 @@ The picture is the same as before; only the way it is computed changed:
   still redraws everything.
 - **Fewer texture reads**: the filter reads each 2×2 block of pixels at once (Gather): 12 reads per pixel for its
   taps instead of 48 (20 instead of 80 in ClearType-compatible mode).
-- **Priority**: the overlay's GPU work goes ahead of other programs' queued work where the driver allows it, and its
-  thread is scheduled as a capture task (MMCSS) so a busy CPU delays it less. The log shows what was applied.
 
 **Checking it on your PC:** add `Diagnostics=1` under `[Debug]` in `OLEDTextFix-NoGhosting.ini`. Twice a second the
 frame just shown is then also drawn the old way (whole screen, one read per pixel) and the two are compared pixel
