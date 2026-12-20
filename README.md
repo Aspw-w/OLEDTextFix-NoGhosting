@@ -340,6 +340,13 @@ The picture is the same as before; only the way it is computed changed:
 - **Fewer texture reads**: the filter reads each 2×2 block of pixels at once (Gather): 12 reads per pixel for its
   taps instead of 48 (20 instead of 80 in ClearType-compatible mode).
 
+**Low-impact mode** (Settings, below Debug mode; on by default; `LowImpact` under `[Performance]`): the check that
+tells identical frames apart (it runs for large updates, e.g. every frame of a windowed game) reads the captured frame
+directly instead of copying it first, which saves one or two full-size copies per check, and while it waits for the
+GPU (at most 3 ms, as before) the thread sleeps on a GPU fence instead of keeping a CPU core busy. The picture is the
+same. Turned off, the app works as before. Desktop Duplication hands frames only to a Direct3D 11 device, so the GPU's
+separate copy engine (Direct3D 12) cannot take over these copies.
+
 **Checking it on your PC:** add `Diagnostics=1` under `[Debug]` in `OLEDTextFix-NoGhosting.ini`. Twice a second the
 frame just shown is then also drawn the old way (whole screen, one read per pixel) and the two are compared pixel
 by pixel. The `DIAG` lines in the log end with `verify=checked/different/pixels`: the last two numbers must stay 0.

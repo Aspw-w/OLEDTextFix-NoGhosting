@@ -31,6 +31,7 @@
 #include <dwmapi.h>
 #include <commctrl.h>
 #include <d3d11.h>
+#include <d3d11_4.h>
 #include <dxgi1_6.h>
 #include <dcomp.h>
 #include <d3dcompiler.h>
@@ -138,6 +139,7 @@ struct Config {
     wchar_t gpu[128] = L"";  // empty = the GPU the monitor is connected to
     int fpsCap = 0;          // 0 = unlimited
     int skipUnchanged = 1;   // do not redraw when the desktop reports a change but the pixels are identical
+    int lowImpact = 1;       // the change check reads the captured frame without a copy and sleeps while it waits (same picture)
     int motionBypass = 1;    // show moving regions directly (no added latency)
     int motionFrames = 3;    // this many changed frames...
     int motionWindowMs = 120;  // ...within this window count as "motion"
@@ -306,6 +308,7 @@ static void LoadConfig() {
     GetPrivateProfileStringW(L"Performance", L"Gpu", c.gpu, c.gpu, 128, g_iniPath);
     c.fpsCap = IniInt(L"Performance", L"FpsCap", c.fpsCap);
     c.skipUnchanged = IniInt(L"Performance", L"SkipUnchanged", c.skipUnchanged) ? 1 : 0;
+    c.lowImpact = IniInt(L"Performance", L"LowImpact", c.lowImpact) ? 1 : 0;
     c.motionBypass = IniInt(L"Performance", L"MotionBypass", c.motionBypass);
     c.motionFrames = std::max(2, IniInt(L"Performance", L"MotionFrames", c.motionFrames));
     c.motionWindowMs = std::max(30, IniInt(L"Performance", L"MotionWindowMs", c.motionWindowMs));
@@ -351,6 +354,7 @@ static void SaveConfig() {
     WritePrivateProfileStringW(L"General", L"Preset", c.preset, g_iniPath);
     WritePrivateProfileStringW(L"Performance", L"Gpu", c.gpu, g_iniPath);
     IniPutI(L"Performance", L"FpsCap", c.fpsCap);
+    IniPutI(L"Performance", L"LowImpact", c.lowImpact);
     IniPutI(L"Performance", L"MotionBypass", c.motionBypass);
     IniPutI(L"Performance", L"MotionFrames", c.motionFrames);
     IniPutI(L"Performance", L"MotionWindowMs", c.motionWindowMs);
@@ -953,6 +957,17 @@ struct Renderer {
     Com<ID3D11PixelShader> psDiff;
     Com<ID3D11Texture2D> cmpTex, cmpRt;
     Com<ID3D11ShaderResourceView> cmpSrv;
+    // Low-impact mode (Config::lowImpact). The check reads the captured frame through frameSrv instead of a copy of
+    // it in cmpTex (the same pixels: one copy less per check, none for an identical frame), and its wait sleeps on
+    // gpuFence plus a high-resolution timer instead of spinning a CPU core (the same 3 ms limit).
+    bool lowImpact = true;
+    Com<ID3D11ShaderResourceView> frameSrv;
+    bool frameSrvNoted = false;
+    Com<ID3D11Fence> gpuFence;
+    Com<ID3D11DeviceContext4> ctx4;
+    UINT64 fenceVal = 0;
+    bool fenceArmed = false;  // the running check signals gpuFence and fenceEvent
+    HANDLE fenceEvent = nullptr, waitTimer = nullptr;
     Com<ID3D11RenderTargetView> cmpRtv;
     Com<ID3D11RasterizerState> rsScissor;
     Com<ID3D11Query> qDiff;
@@ -1084,6 +1099,10 @@ struct Renderer {
         tileFailed = false;
         cmpTex.reset();
         cmpRt.reset();
+        frameSrv.reset();
+        gpuFence.reset();
+        ctx4.reset();
+        fenceArmed = false;
         diffFailed = false;
         checkInFlight = deferMark = tileMag = false;
         tw = th = 0;
@@ -1608,7 +1627,56 @@ struct Renderer {
             Log("Change detector: could not create resources, every desktop update will be redrawn");
             return false;
         }
+        // Low-impact mode's wait: a fence (Windows 10 1703+) and a timer that keeps the 3 ms limit (a plain timer
+        // would end it up to 15.6 ms late). Without them the wait spins as before.
+        if (!fenceEvent) fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!waitTimer) waitTimer = CreateWaitableTimerExW(nullptr, nullptr, 0x2 /*CREATE_WAITABLE_TIMER_HIGH_RESOLUTION*/, TIMER_ALL_ACCESS);
+        Com<ID3D11Device5> d5;
+        if (!fenceEvent || !waitTimer || FAILED(dev.as(d5)) || FAILED(ctx.as(ctx4)) ||
+            // 0, not D3D11_FENCE_FLAG_NONE: MinGW's headers (the release build) define that as 1
+            FAILED(d5->CreateFence(0, (D3D11_FENCE_FLAG)0, __uuidof(ID3D11Fence), (void**)gpuFence.put()))) {
+            gpuFence.reset();
+            ctx4.reset();
+            Log("Low-impact mode: GPU fence or high-resolution timer unavailable, the change check waits by polling");
+        }
         return true;
+    }
+
+    // Low-impact mode: a view of the captured frame itself, so the change check reads it without a copy. Null: copy
+    // it into cmpTex as before (mode off, or the frame cannot be read as a texture on this system).
+    ID3D11ShaderResourceView* FrameView(ID3D11Texture2D* frame) {
+        frameSrv.reset();
+        if (!lowImpact) return nullptr;
+        D3D11_TEXTURE2D_DESC d{};
+        frame->GetDesc(&d);
+        bool ok = (d.BindFlags & D3D11_BIND_SHADER_RESOURCE) && d.Format == capFmt && d.Width == w && d.Height == h &&
+                  d.MipLevels == 1 && d.SampleDesc.Count == 1 && SUCCEEDED(dev->CreateShaderResourceView(frame, nullptr, frameSrv.put()));
+        if (!ok) {
+            frameSrv.reset();
+            if (!frameSrvNoted) { frameSrvNoted = true; Log("Low-impact mode: the captured frame cannot be read directly, it is copied as before"); }
+            return nullptr;
+        }
+        return frameSrv.get();
+    }
+
+    // Waits a little for the change check's result (the caller keeps the 3 ms limit). Low-impact mode with a fence:
+    // the thread sleeps until the GPU is done (measured: wakes 0.01 ms after it, at most 0.1 ms) or until 0.5 ms
+    // before the limit (the timer ends up to ~0.5 ms late, measured), then yields like before for the rest, so the
+    // limit is kept as exactly as before. Otherwise it only yields: Sleep(1) lasts up to 15.6 ms with the default
+    // timer resolution, far longer than the wait itself.
+    void GpuWaitPause(LONGLONG t0, LONGLONG now, LONGLONG freq) {
+        LONGLONG left = t0 + freq * kGpuWaitMs / 1000 - now, tail = freq / 2000;
+        if (fenceArmed && left > tail) {
+            LARGE_INTEGER due;
+            due.QuadPart = -std::max<LONGLONG>(1, (left - tail) * 10000000 / freq);  // 100 ns units, relative
+            if (SetWaitableTimer(waitTimer, &due, 0, nullptr, nullptr, FALSE)) {
+                HANDLE hs[2] = {fenceEvent, waitTimer};
+                WaitForMultipleObjects(2, hs, FALSE, 50);  // 50 ms: only a safety net, the timer ends it at the limit
+                CancelWaitableTimer(waitTimer);
+                return;
+            }
+        }
+        SwitchToThread();
     }
 
     // Resources of the per-tile refinement. Failure only disables the refinement (the old whole-update behaviour).
@@ -1647,8 +1715,6 @@ struct Renderer {
     // and the result is used when it arrives (PollCheck), for motion only. Marking the whole reported area as moving
     // instead made the whole screen go uncorrected for a few hundred ms, again and again.
     static constexpr int kGpuWaitMs = 3;
-    // Sleep(1) lasts up to 15.6 ms with the default timer resolution, far longer than the wait itself: only yield.
-    static void GpuWaitPause(LONGLONG) { SwitchToThread(); }
 
     // A tile counts as changed only when some pixel changed by more than this (1/255 steps). Browsers redraw large
     // areas on every mouse move with values that differ by a step or two (dithered gradients, re-rasterised layers);
@@ -1700,7 +1766,7 @@ struct Renderer {
                     Log("Change detector: GPU busy, result used after drawing (%d times)", refineTimeouts);
                 return true;
             }
-            GpuWaitPause((t.QuadPart - t0) * 1000 / freq);
+            GpuWaitPause(t0, t.QuadPart, freq);
         }
         if (FAILED(hr)) { lastRefine = "not narrowed: readback failed"; return true; }
         if (!ReadTiles(m)) { dNoise++; return false; }
@@ -1716,9 +1782,9 @@ struct Renderer {
         return true;
     }
 
-    // True if any pixel inside the current rects differs between cmpTex (new) and src[0] (stored).
+    // True if any pixel inside the current rects differs between newSrv (the new frame or cmpTex) and src[0] (stored).
     // On any problem it answers true, which is the old behaviour (redraw).
-    bool RectsDiffer() {
+    bool RectsDiffer(ID3D11ShaderResourceView* newSrv) {
         D3D11_VIEWPORT vp{0, 0, (float)w, (float)h, 0, 1};
         ctx->RSSetViewports(1, &vp);
         ctx->RSSetState(rsScissor.get());
@@ -1726,7 +1792,7 @@ struct Renderer {
         ctx->IASetInputLayout(nullptr);
         ctx->VSSetShader(vs.get(), nullptr, 0);
         ctx->PSSetShader(psDiff.get(), nullptr, 0);
-        ID3D11ShaderResourceView* in[2] = {cmpSrv.get(), srv[0][0].get()};
+        ID3D11ShaderResourceView* in[2] = {newSrv, srv[0][0].get()};
         ctx->PSSetShaderResources(2, 2, in);
         ID3D11RenderTargetView* rt = cmpRtv.get();
         const bool tiles = !tileFailed && tileRtv && cmpMaskSrv && tileStage && midRtv && midSrv;
@@ -1763,6 +1829,13 @@ struct Renderer {
             ctx->CopyResource(tileStage.get(), tileRt.get());
             ctx->RSSetViewports(1, &vp);
         }
+        // after the readback copy and the query: when the fence passes, both results are there
+        fenceArmed = false;
+        if (lowImpact && gpuFence && ctx4) {
+            ResetEvent(fenceEvent);  // a late signal from an earlier check would only wake the wait early once
+            fenceArmed = SUCCEEDED(ctx4->Signal(gpuFence.get(), ++fenceVal)) &&
+                         SUCCEEDED(gpuFence->SetEventOnCompletion(fenceVal, fenceEvent));
+        }
         ctx->Flush();
         BOOL any = TRUE;
         LARGE_INTEGER t0, t1, f;
@@ -1776,7 +1849,7 @@ struct Renderer {
                 lastRefine = "not narrowed: GPU busy for too long";
                 return true;
             }
-            GpuWaitPause((t1.QuadPart - t0.QuadPart) * 1000 / f.QuadPart);
+            GpuWaitPause(t0.QuadPart, t1.QuadPart, f.QuadPart);
         }
         if (hr != S_OK) return true;
         return any != FALSE;
@@ -1797,15 +1870,23 @@ struct Renderer {
         }
         // Only large updates are checked: small ones are real in practice and not worth the extra pass
         if (!hidden && !checkInFlight && haveFrame && GetCfg().skipUnchanged && area >= 0.25 * w * h && EnsureDiff()) {
-            for (const RECT& r : rects) {
-                D3D11_BOX box = BoxOf(r);
-                ctx->CopySubresourceRegion(cmpTex.get(), 0, r.left, r.top, 0, frame, 0, &box);
+            ID3D11ShaderResourceView* in = FrameView(frame);
+            ID3D11Texture2D* from = in ? frame : cmpTex.get();  // the new pixels: the frame itself, or its copy
+            if (!in) {
+                in = cmpSrv.get();
+                for (const RECT& r : rects) {
+                    D3D11_BOX box = BoxOf(r);
+                    ctx->CopySubresourceRegion(cmpTex.get(), 0, r.left, r.top, 0, frame, 0, &box);
+                }
             }
-            if (!RectsDiffer()) { dSame++; return false; }
-            for (const RECT& r : rects) {
-                D3D11_BOX box = BoxOf(r);
-                ctx->CopySubresourceRegion(src[0].get(), 0, r.left, r.top, 0, cmpTex.get(), 0, &box);
-            }
+            bool differ = RectsDiffer(in);
+            if (differ)  // queued after the check, which still reads the old pixels of src[0]
+                for (const RECT& r : rects) {
+                    D3D11_BOX box = BoxOf(r);
+                    ctx->CopySubresourceRegion(src[0].get(), 0, r.left, r.top, 0, from, 0, &box);
+                }
+            frameSrv.reset();
+            if (!differ) { dSame++; return false; }
             cur = 0;
             return true;
         }
@@ -2287,6 +2368,7 @@ struct Renderer {
                 Teardown();
             }
             Config c = GetCfg();
+            lowImpact = c.lowImpact != 0;
             if (!c.enabled || g_fullscreenSuspend) {
                 g_status = !c.enabled ? ST_DISABLED : ST_FULLSCREEN;
                 Hide(!c.enabled ? "disabled" : "fullscreen application");
@@ -2748,7 +2830,7 @@ static void HandleTrayCommand(UINT id) {
 enum {
     IDC_ENABLED = 1001, IDC_COMPARE, IDC_LINEAR, IDC_CLEARTYPE, IDC_SUSPEND, IDC_AUTOSTART,
     IDC_MONITOR, IDC_PRESET, IDC_DELETE, IDC_NAME, IDC_SAVEAS, IDC_KERNEL,
-    IDC_SAVE, IDC_DEFAULTS, IDC_CLOSE, IDC_GPU, IDC_FPSCAP, IDC_OPAQUE, IDC_MOTION, IDC_HDR, IDC_CTCANCEL, IDC_DEBUG, IDC_SLIDER0 = 1100,
+    IDC_SAVE, IDC_DEFAULTS, IDC_CLOSE, IDC_GPU, IDC_FPSCAP, IDC_OPAQUE, IDC_MOTION, IDC_HDR, IDC_CTCANCEL, IDC_DEBUG, IDC_LOWIMPACT, IDC_SLIDER0 = 1100,
 };
 
 static const int kSliders = 10;  // 0..5: RX RY GX GY BX BY, 6..7: strength X Y, 8..9: luminance shift X Y
@@ -2756,7 +2838,7 @@ static const wchar_t* kSliderNames[kSliders] = {L"Red  X", L"Red  Y", L"Green  X
 
 struct SettingsUI {
     HWND wnd = nullptr, pattern = nullptr;
-    HWND hdrGeneral, chkEnabled, chkDebug, chkCompare, chkLinear, chkCT, lblCT, chkCtCancel, lblCtCancel, chkSuspend, chkAutostart, lblMon, cmbMon;
+    HWND hdrGeneral, chkEnabled, chkDebug, chkLowImpact, chkCompare, chkLinear, chkCT, lblCT, chkCtCancel, lblCtCancel, chkSuspend, chkAutostart, lblMon, cmbMon;
     HWND hdrPreset, cmbPreset, btnDelete, edtName, btnSaveAs;
     HWND hdrSub, lblSl[kSliders], sl[kSliders], val[kSliders], lblKernel, cmbKernel;
     HWND hdrPerf, lblGpu, cmbGpu, lblFps, cmbFps, chkOpaque, chkMotion, chkHdr;
@@ -2826,6 +2908,7 @@ static void SyncControls() {
     chk(g_ui.chkEnabled, c.enabled);
     chk(g_ui.chkCompare, g_bypass);
     chk(g_ui.chkDebug, g_debugView);
+    chk(g_ui.chkLowImpact, c.lowImpact);
     chk(g_ui.chkLinear, c.linear);
     chk(g_ui.chkCT, c.cleartype);
     chk(g_ui.chkSuspend, c.autoSuspend);
@@ -2914,6 +2997,7 @@ static void Layout() {
     Place(g_ui.hdrGeneral, x, y, w, S(20)); y += S(24);
     Place(g_ui.chkEnabled, x, y, w, rh); y += rh;
     Place(g_ui.chkDebug, x, y, w, rh); y += rh;
+    Place(g_ui.chkLowImpact, x, y, w, rh); y += rh;
     Place(g_ui.chkCompare, x, y, w, rh); y += rh;
     Place(g_ui.chkLinear, x, y, w, rh); y += rh;
     Place(g_ui.chkCT, x, y, w, rh); y += rh;
@@ -2964,7 +3048,7 @@ static void Layout() {
     Place(g_ui.pattern, px, 0, std::max(10, (int)rc.right - px), rc.bottom);
 }
 
-static const int kClientW = 14 + kLeftW + 14 + 720, kClientH = 1089;
+static const int kClientW = 14 + kLeftW + 14 + 720, kClientH = 1113;  // +24: the low-impact row
 
 static void ResizeForDpi() {
     RECT r{0, 0, S(kClientW), S(kClientH)};
@@ -2977,6 +3061,7 @@ static void CreateControls() {
     g_ui.hdrGeneral = Mk(L"STATIC", L"General", 0, 0);
     g_ui.chkEnabled = Mk(L"BUTTON", L"Effect enabled", CB, IDC_ENABLED);
     g_ui.chkDebug = Mk(L"BUTTON", L"Debug mode: tint corrected pixels (green = ClearType text)", CB, IDC_DEBUG);
+    g_ui.chkLowImpact = Mk(L"BUTTON", L"Low-impact mode: fewer GPU copies, no CPU spin (same picture)", CB, IDC_LOWIMPACT);
     g_ui.chkCompare = Mk(L"BUTTON", L"Compare: temporarily turn the effect off (before/after)", CB, IDC_COMPARE);
     g_ui.chkLinear = Mk(L"BUTTON", L"Process in linear light (recommended)", CB, IDC_LINEAR);
     g_ui.chkCT = Mk(L"BUTTON", L"ClearType-compatible mode (check if ClearType is on)", CB, IDC_CLEARTYPE);
@@ -3153,6 +3238,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 case IDC_ENABLED: EditCfg([&](Config& c) { c.enabled = checked(g_ui.chkEnabled); }); break;
                 case IDC_COMPARE: g_bypass = checked(g_ui.chkCompare); Changed(); break;
                 case IDC_DEBUG: g_debugView = checked(g_ui.chkDebug); Changed(); break;
+                case IDC_LOWIMPACT: EditCfg([&](Config& c) { c.lowImpact = checked(g_ui.chkLowImpact) ? 1 : 0; }); break;
                 case IDC_LINEAR: EditCfg([&](Config& c) { c.linear = checked(g_ui.chkLinear); }); Changed(); break;
                 case IDC_CLEARTYPE:
                     EditCfg([&](Config& c) { c.cleartype = checked(g_ui.chkCT); });
