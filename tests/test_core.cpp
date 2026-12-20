@@ -214,6 +214,73 @@ static void TestInsideMask() {
     CHECK(RectsInsideMask(all, m, tw, th, tile, 256, 192, 9, 9));     // reach clamped at the screen border
 }
 
+// DrawRegions against a brute-force model of the shader: each output pixel is a 4x4 filter of clamped source pixels
+// starting at p + base (as PSMain), and 0 in tiles the motion mask hides. After a random source change and mask change,
+// every output pixel whose value changed must lie in a returned region (otherwise a partial redraw would leave it stale).
+static void TestDrawRegions() {
+    const long W = 150, H = 100;
+    const int tile = 16, tw = (int)((W + tile - 1) / tile), th = (int)((H + tile - 1) / tile);
+    std::vector<float> s0(W * H), s1;
+    std::vector<unsigned char> m0((size_t)tw * th), m1;
+    unsigned rng = 12345;
+    auto rnd = [&](int n) { rng = rng * 1103515245u + 12345u; return (int)((rng >> 8) % (unsigned)n); };
+    auto out = [&](const std::vector<float>& s, const std::vector<unsigned char>& m, int bx, int by, long x, long y) {
+        if (m[(size_t)(y / tile) * tw + x / tile]) return -1.0f;
+        float v = 0;
+        for (int j = 0; j < 4; j++)
+            for (int i = 0; i < 4; i++) {
+                long sx = std::min(std::max(x + bx + i, 0L), W - 1), sy = std::min(std::max(y + by + j, 0L), H - 1);
+                v += (float)(1 + i + 4 * j) * s[(size_t)sy * W + sx];
+            }
+        return v;
+    };
+    int stale = 0, outside = 0, trials = 0;
+    for (int t = 0; t < 300; t++) {
+        for (auto& v : s0) v = (float)rnd(256);
+        for (auto& v : m0) v = rnd(4) == 0 ? 255 : 0;
+        const int bx = rnd(9) - 6, by = rnd(9) - 6;  // taps at base .. base + 3, as from ChannelTaps
+        const int rx = std::max(-bx, bx + 3), ry = std::max(-by, by + 3);  // the reach Render() computes
+        s1 = s0;
+        m1 = m0;
+        std::vector<TRect> ch;
+        for (int k = rnd(4); k > 0; k--) {
+            long x0 = rnd((int)W), y0 = rnd((int)H), x1 = std::min(W, x0 + 1 + rnd(30)), y1 = std::min(H, y0 + 1 + rnd(30));
+            ch.push_back({x0, y0, x1, y1});
+            for (long y = y0; y < y1; y++)
+                for (long x = x0; x < x1; x++) s1[(size_t)y * W + x] += 1.0f + (float)rnd(50);
+        }
+        for (int k = rnd(3); k > 0; k--) { size_t i = (size_t)rnd(tw * th); m1[i] = m1[i] ? 0 : 255; }
+        auto regs = DrawRegions(ch, rx, ry, m1, m0, tw, th, tile, W, H, (size_t)(1 + rnd(8)));
+        for (auto& r : regs) outside += r.left < 0 || r.top < 0 || r.right > W || r.bottom > H || r.left >= r.right || r.top >= r.bottom;
+        for (long y = 0; y < H; y++)
+            for (long x = 0; x < W; x++) {
+                if (out(s0, m0, bx, by, x, y) == out(s1, m1, bx, by, x, y)) continue;
+                bool in = false;
+                for (auto& r : regs) in |= x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+                stale += !in;
+            }
+        trials++;
+    }
+    printf("  DrawRegions: %d random updates, %d stale pixels, %d bad regions\n", trials, stale, outside);
+    CHECK(stale == 0 && outside == 0);
+    // nothing changed: nothing to draw; a mask of the wrong size: the whole screen
+    std::vector<unsigned char> m(tw * th, 0);
+    CHECK(DrawRegions(std::vector<TRect>{}, 5, 5, m, m, tw, th, tile, W, H, 48).empty());
+    auto f = DrawRegions(std::vector<TRect>{}, 5, 5, m, std::vector<unsigned char>{}, tw, th, tile, W, H, 48);
+    CHECK(f.size() == 1 && f[0].left == 0 && f[0].top == 0 && f[0].right == W && f[0].bottom == H);
+    // a small change grows by the reach only (and is clipped at the border)
+    auto g = DrawRegions(std::vector<TRect>{{10, 2, 12, 4}}, 5, 3, m, m, tw, th, tile, W, H, 48);
+    CHECK(g.size() == 1 && g[0].left == 5 && g[0].top == 0 && g[0].right == 17 && g[0].bottom == 7);
+    // a run of changed mask tiles is one region; a partial last tile is clipped
+    std::vector<unsigned char> m2 = m;
+    m2[(size_t)(th - 1) * tw + tw - 2] = m2[(size_t)(th - 1) * tw + tw - 1] = 255;
+    auto k = DrawRegions(std::vector<TRect>{}, 0, 0, m2, m, tw, th, tile, W, H, 48);
+    CHECK(k.size() == 1 && k[0].left == (tw - 2) * tile && k[0].top == (th - 1) * tile && k[0].right == W && k[0].bottom == H);
+    // too many regions: their bounding box
+    auto b = DrawRegions(std::vector<TRect>{{0, 0, 1, 1}, {50, 60, 51, 61}, {100, 10, 101, 11}}, 0, 0, m, m, tw, th, tile, W, H, 2);
+    CHECK(b.size() == 1 && b[0].left == 0 && b[0].top == 0 && b[0].right == 101 && b[0].bottom == 61);
+}
+
 // Largest ClearTypeGate value along a 24-px row of linear pixels shown on a dark background (sRGB-encoded first)
 static float MaxCtGate(const float lin[24][3], bool bgr) {
     const float bg = 0.07f;
@@ -268,6 +335,7 @@ int main() {
     TestGate();
     TestRefine();
     TestInsideMask();
+    TestDrawRegions();
     TestClearTypeGate();
     printf("%d checks, %d failed\n", g_n, g_fail);
     return g_fail ? 1 : 0;

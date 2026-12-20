@@ -158,6 +158,57 @@ static inline bool RectsInsideMask(const std::vector<Rect>& rects, const std::ve
     return true;
 }
 
+// Partial redraw: the output pixels that can differ from the last draw. `changed` are the source regions updated
+// since then. Every output pixel reads source pixels at most rx / ry px away (the filter reach), so a source change
+// can alter output pixels up to that far: the regions grow by it. An output pixel also depends on its own tile's byte
+// of the motion mask: tiles whose byte differs between `mask` and `lastMask` are added whole (horizontal runs
+// merged). Everything is clipped to the w x h screen; more than maxRects regions become their bounding box.
+// A mask of the wrong size means "unknown": the whole screen is returned.
+template <class Rect>
+static inline std::vector<Rect> DrawRegions(const std::vector<Rect>& changed, int rx, int ry, const std::vector<unsigned char>& mask,
+                                            const std::vector<unsigned char>& lastMask, int tw, int th, int tile, long w, long h,
+                                            size_t maxRects) {
+    std::vector<Rect> out;
+    Rect full{};
+    full.left = 0; full.top = 0; full.right = w; full.bottom = h;
+    if (w <= 0 || h <= 0) return out;
+    if (tw <= 0 || th <= 0 || (int)mask.size() < tw * th || (int)lastMask.size() < tw * th || rx < 0 || ry < 0)
+        return std::vector<Rect>{full};
+    auto add = [&](long l, long t, long r, long b) {
+        Rect c = full;
+        c.left = std::max<long>(l, 0);
+        c.top = std::max<long>(t, 0);
+        c.right = std::min<long>(r, w);
+        c.bottom = std::min<long>(b, h);
+        if (c.left < c.right && c.top < c.bottom) out.push_back(c);
+    };
+    for (const Rect& r : changed) {
+        if (r.right <= r.left || r.bottom <= r.top) continue;
+        add((long)r.left - rx, (long)r.top - ry, (long)r.right + rx, (long)r.bottom + ry);
+    }
+    for (int ty = 0; ty < th; ty++) {
+        for (int tx = 0; tx < tw;) {
+            size_t i = (size_t)ty * tw + tx;
+            if (mask[i] == lastMask[i]) { tx++; continue; }
+            int tx1 = tx;
+            while (tx1 + 1 < tw && mask[i + (tx1 + 1 - tx)] != lastMask[i + (tx1 + 1 - tx)]) tx1++;
+            add((long)tx * tile, (long)ty * tile, (long)(tx1 + 1) * tile, (long)(ty + 1) * tile);
+            tx = tx1 + 1;
+        }
+    }
+    if (out.size() > maxRects) {
+        Rect u = out[0];
+        for (const Rect& r : out) {
+            u.left = std::min(u.left, r.left);
+            u.top = std::min(u.top, r.top);
+            u.right = std::max(u.right, r.right);
+            u.bottom = std::max(u.bottom, r.bottom);
+        }
+        out.assign(1, u);
+    }
+    return out;
+}
+
 // CPU reference of ClearTypeGate in kShader: was the centre pixel v[3] of a 7-px row (sRGB-encoded) drawn by
 // ClearType? Each channel is normalised to its own range (text of any colour then looks like white on black) before
 // the tests of CtGate: fringes cancel along the row, text-like contrast, smooth 3x-rate subpixel signal.

@@ -608,6 +608,34 @@ float4 VSMain(uint id : SV_VertexID) : SV_Position {
     return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
 }
 
+// PSMain reads 4x4 taps per colour channel. Compiled with OTF_GATHER 1 (what the overlay uses), each 2x2 block of
+// them is one Gather instead of four Loads. It reads the same texels: Gather uses no filtering, and clamp addressing
+// replicates the border exactly like the clamped Load coordinates. OTF_GATHER 0 is the Load version, unchanged; the
+// diagnostic verification draws with it and compares (see Renderer::Verify).
+#ifndef OTF_GATHER
+#define OTF_GATHER 0
+#endif
+SamplerState ptClamp : register(s0);  // point, clamp
+
+// v[j][i] = channel ch (0 = red, 1 = green, 2 = blue) of the texel at q + (i, j), clamped to the screen.
+// inv = 1 / screen size. Gather at the corner shared by a 2x2 block returns that block: x = (left, bottom),
+// y = (right, bottom), z = (right, top), w = (left, top).
+void Taps4(int ch, int2 q, float2 inv, out float v[4][4]) {
+    [unroll] for (int b = 0; b < 2; b++) {
+        [unroll] for (int a = 0; a < 2; a++) {
+            float2 uv = float2(q + int2(2 * a + 1, 2 * b + 1)) * inv;
+            float4 t;
+            if (ch == 0) t = tex.GatherRed(ptClamp, uv);
+            else if (ch == 1) t = tex.GatherGreen(ptClamp, uv);
+            else t = tex.GatherBlue(ptClamp, uv);
+            v[2 * b][2 * a] = t.w;
+            v[2 * b][2 * a + 1] = t.z;
+            v[2 * b + 1][2 * a] = t.x;
+            v[2 * b + 1][2 * a + 1] = t.y;
+        }
+    }
+}
+
 float4 PSMain(float4 pos : SV_Position) : SV_Target {
     int2 p = int2(pos.xy);
     if (tileInfo.z == 1 && p.x < sz.x / 3) return float4(1, 0, 1, 1);  // [Debug] OverlayTest=1: solid magenta band
@@ -626,6 +654,47 @@ float4 PSMain(float4 pos : SV_Position) : SV_Target {
     if (motionMask.Load(int3(p / tileInfo.x, 0)) > 0.5) return float4(0, 0, 0, 0);
     float r = 0, g = 0, b = 0, rc = 0, bc = 0;
     float3 lo = float3(1e9, 1e9, 1e9), hi = float3(-1e9, -1e9, -1e9);
+#if OTF_GATHER
+    // The same taps as the Load version below, fetched first. The sums are written as the mad sequence the compiler
+    // emits for the Load version (each channel: the first two taps joined by one mad, then one mad per tap; the
+    // ClearType sums: one mul, then one mad per tap), so both round identically. Written as `+=`, the compiler joins
+    // the taps differently here, and a few pixels per frame came out one step (1/255) apart.
+    float2 inv = 1.0 / float2(sz.xy + 1);
+    float vR[4][4], vG[4][4], vB[4][4];
+    Taps4(0, p + baseR.xy, inv, vR);
+    Taps4(1, p + baseG.xy, inv, vG);
+    Taps4(2, p + baseB.xy, inv, vB);
+    r = mad(wxR[0] * wyR[0], vR[0][0], wxR[1] * wyR[0] * vR[0][1]);
+    g = mad(wxG[0] * wyG[0], vG[0][0], wxG[1] * wyG[0] * vG[0][1]);
+    b = mad(wxB[0] * wyB[0], vB[0][0], wxB[1] * wyB[0] * vB[0][1]);
+    [unroll] for (int j = 0; j < 4; j++) {
+        [unroll] for (int i = 0; i < 4; i++) {
+            if (j > 0 || i > 1) {
+                r = mad(wxR[i] * wyR[j], vR[j][i], r);
+                g = mad(wxG[i] * wyG[j], vG[j][i], g);
+                b = mad(wxB[i] * wyB[j], vB[j][i], b);
+            }
+            float3 sv = float3(vR[j][i], vG[j][i], vB[j][i]);
+            lo = min(lo, sv);
+            hi = max(hi, sv);
+        }
+    }
+    if (ctInfo.x != 0) {
+        float vRc[4][4], vBc[4][4];
+        Taps4(0, p + int2(baseRc.x, baseR.y), inv, vRc);
+        Taps4(2, p + int2(baseBc.x, baseB.y), inv, vBc);
+        rc = wxRc[0] * wyR[0] * vRc[0][0];
+        bc = wxBc[0] * wyB[0] * vBc[0][0];
+        [unroll] for (int j = 0; j < 4; j++) {
+            [unroll] for (int i = 0; i < 4; i++) {
+                if (j > 0 || i > 0) {
+                    rc = mad(wxRc[i] * wyR[j], vRc[j][i], rc);
+                    bc = mad(wxBc[i] * wyB[j], vBc[j][i], bc);
+                }
+            }
+        }
+    }
+#else
     [unroll] for (int j = 0; j < 4; j++) {
         [unroll] for (int i = 0; i < 4; i++) {
             int2 o = int2(i, j);
@@ -644,6 +713,7 @@ float4 PSMain(float4 pos : SV_Position) : SV_Target {
             }
         }
     }
+#endif
     // Flat or smoothly graded area (window shadow, background): nothing to correct, show the real desktop
     if (tileInfo.w != 0) {
         float3 a = lo, bb = hi;
@@ -686,6 +756,14 @@ float4 PSDiff(float4 pos : SV_Position) : SV_Target {
     float m = max(d.x, max(d.y, d.z));
     if (m == 0) discard;
     return m.xxxx;  // how much it changed: the per-tile reduction keeps the largest change of each tile
+}
+
+// Diagnostic verification: draws a pixel only where two overlay images differ in any channel, alpha included. An
+// occlusion query over this draw counts those pixels.
+float4 PSSame(float4 pos : SV_Position) : SV_Target {
+    int3 p = int3(int2(pos.xy), 0);
+    if (all(diffNew.Load(p) == diffOld.Load(p))) discard;
+    return float4(1, 1, 1, 1);
 }
 
 // Reduces the PSDiff output to one value per 64x64 tile (the motion tile size), so that a desktop update reported
@@ -858,9 +936,11 @@ struct Renderer {
     Com<ID3D11Texture2D> src[2];
     Com<ID3D11ShaderResourceView> srv[2][2];  // [texture][0 = UNORM, 1 = sRGB]
     int cur = 0;
-    Com<ID3D11RenderTargetView> rtv[2];
     Com<ID3D11VertexShader> vs;
-    Com<ID3D11PixelShader> ps;
+    Com<ID3D11PixelShader> ps;     // PSMain with Gather taps (psRef's code if those are unavailable)
+    Com<ID3D11PixelShader> psRef;  // PSMain with Load taps: the shader before the Gather change (verification reference)
+    Com<ID3D11SamplerState> smpPoint;  // point + clamp, for the Gather taps
+    Com<ID3D11RasterizerState> rsDraw;  // scissor on: a draw covers only the regions being redrawn
     Com<ID3D11Buffer> cb;
     // optional ClearType colour-removal pre-pass (WOLED, experimental); resources are created on first use
     Com<ID3D11PixelShader> psCt;
@@ -869,7 +949,6 @@ struct Renderer {
     Com<ID3D11ShaderResourceView> ctSrv;
     Com<ID3D11RenderTargetView> ctRtv;
     bool ctFailed = false;   // creating the pre-pass resources failed: stay off until the size or device changes
-    bool lastCtOn = false;   // the last drawn frame used the pre-pass (widens the cross-adapter copy margin)
     // change detector for same-GPU capture (see PSDiff); resources are created on first use
     Com<ID3D11PixelShader> psDiff;
     Com<ID3D11Texture2D> cmpTex, cmpRt;
@@ -901,12 +980,30 @@ struct Renderer {
     bool haveFrame = false;
     std::vector<uint8_t> meta;
     std::vector<RECT> rects;
-    // cross-adapter mode: the result drawn on the processing GPU is moved to the display GPU via the CPU;
+    // The overlay image is kept in outProc between draws, so a draw only covers the pixels that can have changed
+    // (DrawRegions); the whole image is copied to the back buffer for each present. In cross-adapter mode outProc is
+    // on the processing GPU and the drawn regions reach the display GPU via the CPU (outStage -> outDisp);
     // presentation (swap chain + DirectComposition) always happens on the monitor's GPU.
     Com<ID3D11Texture2D> outProc, outStage, outDisp;
     Com<ID3D11RenderTargetView> outRtv[2];
-    std::vector<RECT> acc;  // regions changed since the last draw
-    bool accFull = true;
+    Com<ID3D11ShaderResourceView> outSrv;  // outProc, read by the verification
+    std::vector<RECT> acc;  // source regions changed since the last draw
+    bool accFull = true;    // draw everything next time
+    // inputs of the last draw other than the desktop and the motion mask: if any differs, everything is drawn
+    CBData lastCb{};
+    CTData lastCt{};
+    bool lastLin = false, lastCtOn = false;
+    // Diagnostic verification (see Verify): the partial Gather draw against a whole-screen Load draw
+    Com<ID3D11PixelShader> psSame;
+    Com<ID3D11Texture2D> vRef, vCt, vHits;
+    Com<ID3D11RenderTargetView> vRefRtv[2], vCtRtv, vHitsRtv;
+    Com<ID3D11ShaderResourceView> vRefSrv, vCtSrv;
+    Com<ID3D11Query> vQuery;
+    bool vFailed = false, vPending = false;
+    LONGLONG vLast = 0;
+    int vChecked = 0, vBad = 0, vLogs = 0;  // per DIAG line (vLogs: in total)
+    UINT64 vMaxPx = 0;
+    DiagStat dDrawn;  // share of the screen drawn per draw (%)
     int hideLogs = 0;
     bool hideLogged = false;  // the last Hide() was logged: log the matching "shown again"
     LONGLONG hiddenAt = 0;
@@ -921,6 +1018,7 @@ struct Renderer {
     Com<ID3D11ShaderResourceView> maskSrv;
 
     void Hide(const char* why = "") {
+        accFull = true;  // whatever happens while hidden, the next draw starts from a whole image
         if (g_overlayVisible.exchange(false)) {
             SetWindowPos(g_overlay, nullptr, 0, 0, 0, 0,
                          SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
@@ -950,18 +1048,24 @@ struct Renderer {
     }
 
     void ReleaseSized() {
-        for (auto& r : rtv) r.reset();
         for (auto& t : srv)
             for (auto& s : t) s.reset();
         for (auto& s : src) s.reset();
         stage.reset();
         shadow.clear();
         for (auto& r : outRtv) r.reset();
+        outSrv.reset();
         outProc.reset();
         outStage.reset();
         outDisp.reset();
         acc.clear();
         accFull = true;
+        for (auto& r : vRefRtv) r.reset();
+        vRefSrv.reset(); vRef.reset();
+        vCtRtv.reset(); vCtSrv.reset(); vCt.reset();
+        vHitsRtv.reset(); vHits.reset();
+        vPending = false;  // a running check compared images that are gone
+        vFailed = false;
         maskSrv.reset();
         maskTex.reset();
         ctRtv.reset();
@@ -1004,6 +1108,11 @@ struct Renderer {
         psTile.reset();
         rsScissor.reset();
         qDiff.reset();
+        psSame.reset();
+        vQuery.reset();
+        rsDraw.reset();
+        smpPoint.reset();
+        psRef.reset();
         ps.reset();
         vs.reset();
         out1.reset();
@@ -1024,9 +1133,10 @@ struct Renderer {
         if (!comp) { Log("Could not load d3dcompiler_47.dll"); return false; }
         auto D3DCompileFn = (pD3DCompile)(void*)GetProcAddress(comp, "D3DCompile");
         if (!D3DCompileFn) return false;
-        auto compile = [&](const char* srcText, size_t len, const char* entry, const char* target, Com<ID3DBlob>& out) {
+        auto compile = [&](const char* srcText, size_t len, const char* entry, const char* target, Com<ID3DBlob>& out,
+                           const D3D_SHADER_MACRO* defs = nullptr) {
             Com<ID3DBlob> err;
-            HRESULT hr = D3DCompileFn(srcText, len, "oledtextfix", nullptr, nullptr, entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
+            HRESULT hr = D3DCompileFn(srcText, len, "oledtextfix", defs, nullptr, entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
                                       out.put(), err.put());
             if (FAILED(hr)) Log("%s compile error: %s", entry, err ? (const char*)err->GetBufferPointer() : "?");
             return SUCCEEDED(hr);
@@ -1035,7 +1145,39 @@ struct Renderer {
         if (!compile(kShader, sizeof(kShader) - 1, "VSMain", "vs_5_0", vsb)) return false;
         if (!compile(kShader, sizeof(kShader) - 1, "PSMain", "ps_5_0", psb)) return false;
         if (FAILED(dev->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), nullptr, vs.put()))) return false;
-        if (FAILED(dev->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, ps.put()))) return false;
+        if (FAILED(dev->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, psRef.put()))) return false;
+        // Gather taps (see Taps4) need the point/clamp sampler; without either, PSMain keeps the Load taps
+        D3D11_SAMPLER_DESC sd{};
+        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+        sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
+        sd.MaxLOD = D3D11_FLOAT32_MAX;
+        const D3D_SHADER_MACRO gather[] = {{"OTF_GATHER", "1"}, {nullptr, nullptr}};
+        Com<ID3DBlob> gsb;
+        if (SUCCEEDED(dev->CreateSamplerState(&sd, smpPoint.put())) &&
+            compile(kShader, sizeof(kShader) - 1, "PSMain", "ps_5_0", gsb, gather) &&
+            SUCCEEDED(dev->CreatePixelShader(gsb->GetBufferPointer(), gsb->GetBufferSize(), nullptr, ps.put()))) {
+            Log("Filter taps: Gather");
+        } else {
+            Log("Filter taps: Load (Gather unavailable)");
+            if (FAILED(dev->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, ps.put()))) return false;
+        }
+        // Partial redraw needs a scissor rectangle; without it every draw covers the whole screen (as before)
+        D3D11_RASTERIZER_DESC rd{};
+        rd.FillMode = D3D11_FILL_SOLID;
+        rd.CullMode = D3D11_CULL_NONE;
+        rd.ScissorEnable = TRUE;
+        rd.DepthClipEnable = TRUE;
+        if (FAILED(dev->CreateRasterizerState(&rd, rsDraw.put()))) {
+            rsDraw.reset();
+            Log("Scissor state unavailable: the whole screen is drawn every time");
+        }
+        Com<ID3DBlob> smb;
+        if (compile(kShader, sizeof(kShader) - 1, "PSSame", "ps_5_0", smb) &&
+            SUCCEEDED(dev->CreatePixelShader(smb->GetBufferPointer(), smb->GetBufferSize(), nullptr, psSame.put())))
+            ;
+        else
+            psSame.reset();
         // The ClearType pre-pass is optional: if it does not compile, the filter still works without it
         Com<ID3DBlob> ctb;
         if (compile(kShader, sizeof(kShader) - 1, "PSCancel", "ps_5_0", ctb) &&
@@ -1067,6 +1209,18 @@ struct Renderer {
                                    D3D11_SDK_VERSION, d.put(), nullptr, c.put());
         if (FAILED(hr)) Log("D3D11CreateDevice error 0x%08lx", hr);
         return SUCCEEDED(hr);
+    }
+
+    // A busy GPU (a game, a local AI model) runs its queued work first, and our copies and draws wait behind it.
+    // Our work per update is short, so it is put ahead. Drivers may ignore it (e.g. with hardware-accelerated GPU
+    // scheduling); the log shows the priority in effect.
+    static void RaiseGpuPriority(const Com<ID3D11Device>& d, const char* which) {
+        Com<IDXGIDevice> x;
+        if (!d || FAILED(d.as(x))) return;
+        HRESULT hr = x->SetGPUThreadPriority(7);  // 7 = highest (range -7 .. 7)
+        INT now = 0;
+        x->GetGPUThreadPriority(&now);
+        Log("GPU priority (%s GPU): %d%s", which, now, FAILED(hr) ? " (could not be raised)" : "");
     }
 
     bool Init() {
@@ -1126,6 +1280,8 @@ struct Renderer {
             cdev.as(dev);
             cctx.as(ctx);
         }
+        RaiseGpuPriority(cdev, "monitor");
+        if (cross) RaiseGpuPriority(dev, "processing");
 
         if (!CompileShaders()) return false;
         {
@@ -1180,6 +1336,23 @@ struct Renderer {
         return true;
     }
 
+    // views[0]: the capture format; views[1]: its sRGB view (8-bit only), which the linear-light option draws through
+    bool MakeTargetViews(ID3D11Texture2D* t, Com<ID3D11RenderTargetView> views[2]) {
+        D3D11_RENDER_TARGET_VIEW_DESC rd{};
+        rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+        rd.Format = capFmt;
+        if (FAILED(dev->CreateRenderTargetView(t, &rd, views[0].put()))) return false;
+        views[1].reset();
+        if (capFmt == DXGI_FORMAT_B8G8R8A8_UNORM) {
+            rd.Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+            if (FAILED(dev->CreateRenderTargetView(t, &rd, views[1].put()))) {
+                Log("sRGB RTV not supported — linear mode will run in gamma space");
+                views[1].reset();
+            }
+        }
+        return true;
+    }
+
     bool EnsureSize(UINT nw, UINT nh) {
         if (nw == w && nh == h && sc) return true;
         ReleaseSized();
@@ -1218,45 +1391,36 @@ struct Renderer {
             HRESULT hr = sc->ResizeBuffers(2, w, h, capFmt, 0);
             if (FAILED(hr)) { Log("ResizeBuffers error 0x%08lx", hr); return false; }
         }
-        // Render target: the back buffer directly on the same GPU; an intermediate texture on the processing GPU in cross mode
-        Com<ID3D11Texture2D> target;
-        if (!cross) {
-            if (FAILED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)target.put()))) return false;
-        } else {
+        // Render target: outProc, which keeps the overlay image between draws (see Render); cross mode also needs the
+        // CPU copy path to the display GPU (cross mode is 8-bit only, see StartDuplication)
+        {
             D3D11_TEXTURE2D_DESC td{};
             td.Width = w;
             td.Height = h;
             td.MipLevels = 1;
             td.ArraySize = 1;
-            td.Format = DXGI_FORMAT_B8G8R8A8_TYPELESS;
+            td.Format = TypelessFor(capFmt);
             td.SampleDesc.Count = 1;
             td.Usage = D3D11_USAGE_DEFAULT;
-            td.BindFlags = D3D11_BIND_RENDER_TARGET;
+            td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
             if (FAILED(dev->CreateTexture2D(&td, nullptr, outProc.put()))) return false;
-            target.p = outProc.p;
-            target.p->AddRef();
-            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-            td.Usage = D3D11_USAGE_STAGING;
-            td.BindFlags = 0;
-            td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-            if (FAILED(dev->CreateTexture2D(&td, nullptr, outStage.put()))) return false;
-            td.Usage = D3D11_USAGE_DEFAULT;
-            td.CPUAccessFlags = 0;
-            if (FAILED(cdev->CreateTexture2D(&td, nullptr, outDisp.put()))) return false;
-        }
-        Com<ID3D11RenderTargetView>* views = cross ? outRtv : rtv;
-        D3D11_RENDER_TARGET_VIEW_DESC rd{};
-        rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
-        rd.Format = capFmt;
-        if (FAILED(dev->CreateRenderTargetView(target.get(), &rd, views[0].put()))) return false;
-        views[1].reset();
-        if (capFmt == DXGI_FORMAT_B8G8R8A8_UNORM) {
-            rd.Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
-            if (FAILED(dev->CreateRenderTargetView(target.get(), &rd, views[1].put()))) {
-                Log("sRGB RTV not supported — linear mode will run in gamma space");
-                views[1].reset();
+            D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+            sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            sd.Texture2D.MipLevels = 1;
+            sd.Format = capFmt;
+            if (FAILED(dev->CreateShaderResourceView(outProc.get(), &sd, outSrv.put()))) outSrv.reset();  // verification only
+            if (cross) {
+                td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                td.Usage = D3D11_USAGE_STAGING;
+                td.BindFlags = 0;
+                td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                if (FAILED(dev->CreateTexture2D(&td, nullptr, outStage.put()))) return false;
+                td.Usage = D3D11_USAGE_DEFAULT;
+                td.CPUAccessFlags = 0;
+                if (FAILED(cdev->CreateTexture2D(&td, nullptr, outDisp.put()))) return false;
             }
         }
+        if (!MakeTargetViews(outProc.get(), outRtv)) return false;
         accFull = true;
         tw = (int)(w + TILE - 1) / TILE;
         th = (int)(h + TILE - 1) / TILE;
@@ -1777,12 +1941,121 @@ struct Renderer {
         return true;
     }
 
+    // Diagnostic mode only. Every 0.5 s the frame just drawn (only the regions that can have changed, Gather taps) is
+    // drawn again the way every frame was drawn before (whole screen, Load taps), and the two are compared on the GPU
+    // pixel by pixel, alpha included. The count is read a few frames later without waiting and goes to the DIAG line
+    // as verify=checked/mismatched/most px. Any mismatch means the optimised drawing changed the picture.
+    bool EnsureVerify(bool ctOn) {
+        if (vFailed) return false;
+        auto fail = [&](const char* why) {
+            vFailed = true;
+            Log("DIAG verify unavailable: %s", why);
+            return false;
+        };
+        if (!psSame || !psRef || !outSrv) return fail("shader or view missing");
+        if (!vQuery) {
+            D3D11_QUERY_DESC qd{D3D11_QUERY_OCCLUSION, 0};
+            if (FAILED(dev->CreateQuery(&qd, vQuery.put()))) return fail("query");
+        }
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = w;
+        td.Height = h;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        if (!vRef) {
+            td.Format = TypelessFor(capFmt);
+            D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+            sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            sd.Texture2D.MipLevels = 1;
+            sd.Format = capFmt;
+            if (FAILED(dev->CreateTexture2D(&td, nullptr, vRef.put())) || !MakeTargetViews(vRef.get(), vRefRtv) ||
+                FAILED(dev->CreateShaderResourceView(vRef.get(), &sd, vRefSrv.put())))
+                return fail("reference image");
+            if (outRtv[1] && !vRefRtv[1]) return fail("sRGB view");
+            td.Format = DXGI_FORMAT_R8_UNORM;
+            td.BindFlags = D3D11_BIND_RENDER_TARGET;
+            if (FAILED(dev->CreateTexture2D(&td, nullptr, vHits.put())) || FAILED(dev->CreateRenderTargetView(vHits.get(), nullptr, vHitsRtv.put())))
+                return fail("compare target");
+        }
+        if (ctOn && !vCt) {
+            td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;  // as ctTex
+            td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+            if (FAILED(dev->CreateTexture2D(&td, nullptr, vCt.put())) || FAILED(dev->CreateShaderResourceView(vCt.get(), nullptr, vCtSrv.put())) ||
+                FAILED(dev->CreateRenderTargetView(vCt.get(), nullptr, vCtRtv.put())))
+                return fail("pre-pass image");
+        }
+        return true;
+    }
+
+    void VerifyPoll() {
+        if (!vPending) return;
+        UINT64 n = 0;
+        HRESULT hr = ctx->GetData(vQuery.get(), &n, sizeof n, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        if (hr == S_FALSE) return;  // not done yet
+        vPending = false;
+        if (hr != S_OK) return;
+        vChecked++;
+        if (n) {
+            vBad++;
+            vMaxPx = std::max(vMaxPx, n);
+            if (vLogs < 50) { vLogs++; Log("DIAG verify: %llu pixels differ from the whole-screen Load draw", (unsigned long long)n); }
+        }
+    }
+
+    // Called right after the draw: the constant buffers (b0, b1), the sampler and the mask texture hold this frame's data
+    void Verify(bool ctOn, bool lin) {
+        VerifyPoll();
+        LARGE_INTEGER now, f;
+        QueryPerformanceCounter(&now);
+        QueryPerformanceFrequency(&f);
+        if (vPending || vFailed || now.QuadPart - vLast < f.QuadPart / 2) return;
+        if (!EnsureVerify(ctOn)) return;
+        vLast = now.QuadPart;
+        ID3D11ShaderResourceView* none[2] = {};
+        ID3D11ShaderResourceView* sv = srv[cur][lin ? 1 : 0].get();
+        D3D11_VIEWPORT vp{0, 0, (float)w, (float)h, 0, 1};
+        ctx->RSSetViewports(1, &vp);
+        ctx->RSSetState(nullptr);  // whole screen
+        if (ctOn) {
+            ID3D11RenderTargetView* crt = vCtRtv.get();
+            ctx->OMSetRenderTargets(1, &crt, nullptr);
+            ctx->PSSetShader(psCt.get(), nullptr, 0);
+            ctx->PSSetShaderResources(0, 1, &sv);
+            ctx->Draw(3, 0);
+            ctx->PSSetShaderResources(0, 1, none);
+            sv = vCtSrv.get();
+        }
+        ID3D11RenderTargetView* rt = vRefRtv[lin ? 1 : 0].get();
+        ctx->OMSetRenderTargets(1, &rt, nullptr);
+        ctx->PSSetShader(psRef.get(), nullptr, 0);
+        ID3D11ShaderResourceView* svs[2] = {sv, maskSrv.get()};
+        ctx->PSSetShaderResources(0, 2, svs);
+        ID3D11ShaderResourceView* deskSv = srv[cur][lin ? 1 : 0].get();
+        ctx->PSSetShaderResources(5, 1, &deskSv);
+        ctx->Draw(3, 0);
+        ctx->PSSetShaderResources(0, 2, none);
+        ctx->PSSetShaderResources(5, 1, none);
+        ID3D11RenderTargetView* ht = vHitsRtv.get();
+        ctx->OMSetRenderTargets(1, &ht, nullptr);
+        ctx->PSSetShader(psSame.get(), nullptr, 0);
+        ID3D11ShaderResourceView* cmp[2] = {outSrv.get(), vRefSrv.get()};
+        ctx->PSSetShaderResources(2, 2, cmp);
+        ctx->Begin(vQuery.get());
+        ctx->Draw(3, 0);
+        ctx->End(vQuery.get());
+        ctx->PSSetShaderResources(2, 2, none);
+        ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        vPending = true;
+    }
+
     void Render() {
         Config c = GetCfg();
         bool bypass = g_bypass.load();
         // pre-pass only for WOLED layouts, 8-bit capture (HDR/10-bit untested), and when the user turned it on
         bool ctOn = !bypass && c.ctCancel && c.woled && capFmt == DXGI_FORMAT_B8G8R8A8_UNORM && EnsureCt();
-        lastCtOn = ctOn;
         CBData d{};
         const float lumX = c.woled ? c.lumX : 0.0f, lumY = c.woled ? c.lumY : 0.0f;  // WOLED layouts only
         for (int ch = 0; ch < 3; ch++) {
@@ -1821,7 +2094,7 @@ struct Renderer {
         d.size[1] = (int)h - 1;
         d.tile[0] = TILE;
         d.tile[2] = c.overlayTest;
-        Com<ID3D11RenderTargetView>* views = cross ? outRtv : rtv;
+        Com<ID3D11RenderTargetView>* views = outRtv;
         bool lin = c.linear && srv[cur][1] && views[1];
         bool scrgb = capFmt == DXGI_FORMAT_R16G16B16A16_FLOAT;
         d.tile[3] = (c.flatSkip > 0 && !bypass && !ctOn && !scrgb) ? (lin ? c.flatSkip : -c.flatSkip) : 0;
@@ -1830,6 +2103,37 @@ struct Renderer {
         // opaque overlay, upgrade by comparing at their precision once tested on such a desktop.
         d.size[2] = capFmt == DXGI_FORMAT_B8G8R8A8_UNORM ? 1 : 0;
         d.size[3] = lin ? 1 : 0;
+        // ClearType pre-pass constants: its output is in the same space the main pass expects (linear when it reads
+        // the sRGB view, sRGB-encoded otherwise)
+        CTData t{};
+        if (ctOn) {
+            t.gate[0] = c.ctQ0; t.gate[1] = c.ctQ1; t.gate[2] = c.ctLuma; t.gate[3] = c.ctAmount;
+            t.rough[0] = c.ctRough0; t.rough[1] = c.ctRough1; t.rough[2] = 1.0f;
+            t.mode[0] = t.mode[1] = lin ? 0 : 1;
+            t.mode[2] = g_ctBGR.load() ? 1 : 0;
+            t.size[0] = (int)w - 1; t.size[1] = (int)h - 1;
+        }
+        // Which pixels to draw. A change of any input other than the desktop and the motion mask (a setting, bypass,
+        // the debug view, the ClearType order, the pre-pass) can change every pixel: everything is drawn. Otherwise
+        // only the pixels that the changed desktop regions and mask tiles can reach (DrawRegions); every other pixel
+        // of outProc would come out exactly as it already is.
+        const RECT whole{0, 0, (LONG)w, (LONG)h};
+        bool full = accFull || !rsDraw || lin != lastLin || ctOn != lastCtOn || memcmp(&d, &lastCb, sizeof d) != 0 ||
+                    (ctOn && memcmp(&t, &lastCt, sizeof t) != 0);
+        std::vector<RECT> draw;
+        if (!full) draw = DrawRegions(acc, reachX, reachY, mask, lastMask, tw, th, TILE, (long)w, (long)h, 48);
+        if (draw.empty()) draw.assign(1, whole);  // a draw was asked for although nothing can have changed (rare)
+        lastCb = d;
+        lastCt = t;
+        lastLin = lin;
+        lastCtOn = ctOn;
+        acc.clear();
+        accFull = false;
+        if (c.diag) {
+            double a = 0;
+            for (const RECT& r : draw) a += (double)(r.right - r.left) * (r.bottom - r.top);
+            dDrawn.add(100.0 * std::min(a, (double)w * h) / ((double)w * h));
+        }
         ctx->UpdateSubresource(maskTex.get(), 0, nullptr, mask.data(), (UINT)tw, 0);
         lastMask = mask;
         D3D11_MAPPED_SUBRESOURCE m;
@@ -1844,15 +2148,18 @@ struct Renderer {
         ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         ctx->IASetInputLayout(nullptr);
         ctx->VSSetShader(vs.get(), nullptr, 0);
+        ctx->RSSetState(rsDraw.get());  // null (no scissor) only when unavailable, and then `draw` is the whole screen
+        ID3D11SamplerState* smp = smpPoint.get();
+        ctx->PSSetSamplers(0, 1, &smp);
+        auto drawRegions = [&] {
+            for (const RECT& r : draw) {
+                ctx->RSSetScissorRects(1, &r);
+                ctx->Draw(3, 0);
+            }
+        };
         if (ctOn) {
-            // pass 1: remove ClearType colour; output is in the same space the main pass expects (linear when it
-            // reads the sRGB view, sRGB-encoded otherwise), so the main pass only reads ctSrv instead of the capture
-            CTData t{};
-            t.gate[0] = c.ctQ0; t.gate[1] = c.ctQ1; t.gate[2] = c.ctLuma; t.gate[3] = c.ctAmount;
-            t.rough[0] = c.ctRough0; t.rough[1] = c.ctRough1; t.rough[2] = 1.0f;
-            t.mode[0] = t.mode[1] = lin ? 0 : 1;
-            t.mode[2] = g_ctBGR.load() ? 1 : 0;
-            t.size[0] = (int)w - 1; t.size[1] = (int)h - 1;
+            // pass 1: remove ClearType colour, so the main pass reads ctSrv instead of the capture. ctTex keeps its
+            // other pixels too: one depends on the capture 3 px left and right, which `draw` covers (reachX >= 3)
             D3D11_MAPPED_SUBRESOURCE mc;
             if (SUCCEEDED(ctx->Map(cbCt.get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mc))) {
                 memcpy(mc.pData, &t, sizeof t);
@@ -1864,12 +2171,12 @@ struct Renderer {
             ID3D11Buffer* b1 = cbCt.get();
             ctx->PSSetConstantBuffers(1, 1, &b1);
             ctx->PSSetShaderResources(0, 1, &sv);
-            ctx->Draw(3, 0);
+            drawRegions();
             ID3D11ShaderResourceView* none1 = nullptr;
             ctx->PSSetShaderResources(0, 1, &none1);
             sv = ctSrv.get();
         }
-        const bool diagOn = GetCfg().diag != 0;
+        const bool diagOn = c.diag != 0;
         if (diagOn) DiagGpuBegin();
         ctx->OMSetRenderTargets(1, &rt, nullptr);
         ctx->PSSetShader(ps.get(), nullptr, 0);
@@ -1879,12 +2186,28 @@ struct Renderer {
         ctx->PSSetShaderResources(0, 2, svs);
         ID3D11ShaderResourceView* deskSv = srv[cur][lin ? 1 : 0].get();
         ctx->PSSetShaderResources(5, 1, &deskSv);
-        ctx->Draw(3, 0);
+        drawRegions();
         ID3D11ShaderResourceView* nullSrv[2] = {};
         ctx->PSSetShaderResources(0, 2, nullSrv);
         ctx->PSSetShaderResources(5, 1, nullSrv);
         if (diagOn) DiagGpuEnd();
-        if (cross && !TransferToDisplay()) return;
+        ctx->RSSetState(nullptr);
+        if (diagOn) Verify(ctOn, lin);
+        // The whole image goes to the back buffer: with the flip model each present must hold a complete image
+        if (cross) {
+            if (!TransferToDisplay(draw)) { accFull = true; return; }
+        } else {
+            Com<ID3D11Texture2D> bb;
+            if (FAILED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)bb.put()))) { accFull = true; return; }
+            ctx->OMSetRenderTargets(0, nullptr, nullptr);
+            ctx->CopyResource(bb.get(), outProc.get());
+        }
+        // Always a whole-image present, no dirty rects. Windows reports each overlay present back to Desktop
+        // Duplication as a desktop update of the presented area (measured: a dirty rect comes back grown by 1 px, a
+        // whole present as the whole screen), although the overlay is excluded from capture. A whole-screen echo is
+        // a large update, which the identical-frame check drops. A small one is not checked (see IngestSameGpu), so it
+        // counted as a change: redraw, present, echo again, and after 3 rounds the area was shown uncorrected as
+        // "moving" (around the mouse pointer, where hover effects start it).
         LARGE_INTEGER pf, p0, p1;
         QueryPerformanceFrequency(&pf);
         QueryPerformanceCounter(&p0);
@@ -1895,28 +2218,8 @@ struct Renderer {
         Show();
     }
 
-    // Cross mode: move changed regions (grown by the filter reach) to the display GPU
-    bool TransferToDisplay() {
-        std::vector<RECT> list;
-        const LONG M = lastCtOn ? 10 : 6;  // the filter samples at most ~4 px away (+3 px for the ClearType pre-pass)
-        if (accFull) {
-            list.push_back(RECT{0, 0, (LONG)w, (LONG)h});
-        } else {
-            RECT u{(LONG)w, (LONG)h, 0, 0};
-            for (RECT r : acc) {
-                r.left = std::max(0L, r.left - M);
-                r.top = std::max(0L, r.top - M);
-                r.right = std::min((LONG)w, r.right + M);
-                r.bottom = std::min((LONG)h, r.bottom + M);
-                if (r.right <= r.left || r.bottom <= r.top) continue;
-                list.push_back(r);
-                u.left = std::min(u.left, r.left);
-                u.top = std::min(u.top, r.top);
-                u.right = std::max(u.right, r.right);
-                u.bottom = std::max(u.bottom, r.bottom);
-            }
-            if (list.size() > 48) list.assign(1, u);
-        }
+    // Cross mode: move the regions just drawn to the display GPU, then the whole image to the back buffer
+    bool TransferToDisplay(const std::vector<RECT>& list) {
         for (const RECT& r : list) {
             D3D11_BOX box = BoxOf(r);
             ctx->CopySubresourceRegion(outStage.get(), 0, r.left, r.top, 0, outProc.get(), 0, &box);
@@ -1932,9 +2235,22 @@ struct Renderer {
         Com<ID3D11Texture2D> bb;
         if (FAILED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)bb.put()))) return false;
         cctx->CopyResource(bb.get(), outDisp.get());  // with the flip model the whole buffer must be written on every present
-        acc.clear();
-        accFull = false;
         return true;
+    }
+
+    // Source regions changed since the last draw. Without draws for a long time (a windowed game in a tile shown
+    // transparent) they collapse to their bounding box, so the list stays short; a larger area is still correct.
+    void AddAcc(const std::vector<RECT>& rs) {
+        acc.insert(acc.end(), rs.begin(), rs.end());
+        if (acc.size() <= 64) return;
+        RECT u = acc[0];
+        for (const RECT& r : acc) {
+            u.left = std::min(u.left, r.left);
+            u.top = std::min(u.top, r.top);
+            u.right = std::max(u.right, r.right);
+            u.bottom = std::max(u.bottom, r.bottom);
+        }
+        acc.assign(1, u);
     }
 
     // Mark tiles of changed regions: a tile that changes repeatedly within a short time counts as "moving"
@@ -2078,7 +2394,7 @@ struct Renderer {
                             }
                             QueryPerformanceCounter(&now);
                             if (!deferMark) MarkTiles(now.QuadPart, freq.QuadPart, c, rects);
-                            if (cross) acc.insert(acc.end(), rects.begin(), rects.end());
+                            AddAcc(rects);  // the next draw covers what these regions can reach
                         }
                     }
                 }
@@ -2089,10 +2405,8 @@ struct Renderer {
             if (haveFrame && tw) {
                 QueryPerformanceCounter(&now);
                 if (checkInFlight) PollCheck(now.QuadPart, freq.QuadPart, c);
-                if (BuildMask(now.QuadPart, c.motionBypass && !g_bypass, &motionTiles)) {
-                    pending = true;   // a region started or stopped moving
-                    accFull = true;   // move the whole screen in cross mode
-                }
+                // a region started or stopped moving: the next draw covers the tiles whose mask changed (DrawRegions)
+                if (BuildMask(now.QuadPart, c.motionBypass && !g_bypass, &motionTiles)) pending = true;
                 g_motionTiles = motionTiles;
                 // "The effect switches on and off": when nearly every tile counts as moving, the whole
                 // screen is shown uncorrected until it settles. Log it so such reports can be told apart
@@ -2151,7 +2465,9 @@ struct Renderer {
                             c.motionWindowMs, c.motionSettleMs, c.linear, c.kernel, c.ctCancel, c.preset);
                         Log("DIAG columns: dda=desktop updates/s draw=overlay frames/s acq=AcquireNextFrame ms ingest=CPU copy ms render=Render() CPU ms "
                             "present=Present() ms gpu=draw GPU ms lat=DWM present -> overlay Present returned (avg/max ms) buckets=<4/<8/<16/>=16 ms same=updates with identical pixels (skipped) "
-                            "refined=large updates narrowed to the tiles that really changed");
+                            "refined=large updates narrowed to the tiles that really changed "
+                            "drawn=share of the screen drawn per overlay frame (avg/max %%) "
+                            "verify=frames compared with a whole-screen draw / of them different / most different pixels (must be 0)");
                     }
                     if (++dOvTick % 10 == 1) {  // overlay window state: is it visible, cloaked by DWM, on the right display?
                         DWORD cloaked = 0;
@@ -2170,13 +2486,19 @@ struct Renderer {
                             g_bypass.load() ? 1 : 0, c.strength, c.kernel, c.linear, c.overlayAlpha == 255 ? 1 : 0,
                             c.off[0][0], c.off[0][1], c.off[1][0], c.off[1][1], c.off[2][0], c.off[2][1], c.cleartype, c.ctCancel);
                     }
-                    if (dda || frames) {
+                    VerifyPoll();
+                    if (dda || frames || vChecked) {
                         Log("DIAG dda=%d draw=%d moveTiles<=%d rects<=%d area=%.0f/%.0f px acq=%.2f/%.2f ingest=%.2f/%.2f render=%.2f/%.2f "
-                            "present=%.2f/%.2f gpu=%.2f/%.2f lat=%.2f/%.2f buckets=%d/%d/%d/%d timeouts=%d same=%d noise=%d fade=%d refined=%d",
+                            "present=%.2f/%.2f gpu=%.2f/%.2f lat=%.2f/%.2f buckets=%d/%d/%d/%d timeouts=%d same=%d noise=%d fade=%d refined=%d "
+                            "drawn=%.1f/%.1f verify=%d/%d/%llu",
                             dda, frames, dMaxTiles, dMaxRects, dArea.avg(), dArea.mx, dAcq.avg(), dAcq.mx, dIngest.avg(), dIngest.mx,
                             dRender.avg(), dRender.mx, dPresent.avg(), dPresent.mx, dGpu.avg(), dGpu.mx, dLat.avg(), dLat.mx,
-                            dBuckets[0], dBuckets[1], dBuckets[2], dBuckets[3], dTimeouts, dSame, dNoise, dFade, dRefined);
+                            dBuckets[0], dBuckets[1], dBuckets[2], dBuckets[3], dTimeouts, dSame, dNoise, dFade, dRefined,
+                            dDrawn.avg(), dDrawn.mx, vChecked, vBad, (unsigned long long)vMaxPx);
                     }
+                    vChecked = vBad = 0;
+                    vMaxPx = 0;
+                    dDrawn.reset();
                     dAcq.reset(); dIngest.reset(); dRender.reset(); dPresent.reset(); dGpu.reset(); dLat.reset(); dArea.reset();
                     dBuckets[0] = dBuckets[1] = dBuckets[2] = dBuckets[3] = 0;
                     dMaxRects = dMaxTiles = dTimeouts = dSame = dNoise = dFade = dRefined = 0;
@@ -2193,8 +2515,28 @@ struct Renderer {
 
 static DWORD WINAPI RenderThread(void*) {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    Renderer r;
-    r.Loop();
+    // MMCSS "Capture" task: while the CPU is busy (a game, a build) this thread still runs promptly when a desktop
+    // frame arrives. The service limits such threads itself (they cannot starve the system). Without it: a plain boost.
+    typedef HANDLE(WINAPI * PFN_AvSet)(LPCWSTR, LPDWORD);
+    typedef BOOL(WINAPI * PFN_AvRevert)(HANDLE);
+    HMODULE avrt = LoadLibraryW(L"avrt.dll");
+    auto avSet = avrt ? (PFN_AvSet)(void*)GetProcAddress(avrt, "AvSetMmThreadCharacteristicsW") : nullptr;
+    auto avRevert = avrt ? (PFN_AvRevert)(void*)GetProcAddress(avrt, "AvRevertMmThreadCharacteristics") : nullptr;
+    DWORD task = 0;
+    HANDLE mm = avSet ? avSet(L"Capture", &task) : nullptr;
+    if (mm) {
+        Log("Render thread: MMCSS \"Capture\"");
+    } else {
+        DWORD err = GetLastError();
+        BOOL ok = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        Log("Render thread: MMCSS unavailable (%lu), priority above normal%s", err, ok ? "" : " could not be set either");
+    }
+    {
+        Renderer r;
+        r.Loop();
+    }
+    if (mm && avRevert) avRevert(mm);
+    if (avrt) FreeLibrary(avrt);
     CoUninitialize();
     return 0;
 }

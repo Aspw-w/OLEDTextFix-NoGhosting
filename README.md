@@ -329,6 +329,24 @@ Options at the bottom of the Settings window:
 
 The status line shows **processed / captured** frames per second and the GPU in use.
 
+### Less work per update (OLEDTextFix-NoGhosting)
+
+The picture is the same as before; only the way it is computed changed:
+
+- **Only the changed part is drawn again.** The overlay image is kept between updates, and an update corrects only
+  the pixels it can affect (the changed area plus the few pixels the filter reads around it, and tiles that start
+  or stop moving). A blinking caret costs a few hundred pixels instead of the whole screen. A change of any setting
+  still redraws everything.
+- **Fewer texture reads**: the filter reads each 2×2 block of pixels at once (Gather): 12 reads per pixel for its
+  taps instead of 48 (20 instead of 80 in ClearType-compatible mode).
+- **Priority**: the overlay's GPU work goes ahead of other programs' queued work where the driver allows it, and its
+  thread is scheduled as a capture task (MMCSS) so a busy CPU delays it less. The log shows what was applied.
+
+**Checking it on your PC:** add `Diagnostics=1` under `[Debug]` in `OLEDTextFix-NoGhosting.ini`. Twice a second the
+frame just shown is then also drawn the old way (whole screen, one read per pixel) and the two are compared pixel
+by pixel. The `DIAG` lines in the log end with `verify=checked/different/pixels`: the last two numbers must stay 0.
+`drawn=` shows how much of the screen an update drew (average / largest, in %).
+
 **Higher idle power?** Watch the status line with the screen completely still. If the captured
 count is high while nothing visibly changes, something on the desktop (an animation, a blinking
 cursor, a video) keeps updating the screen; every update is processed. If all counts are 0

@@ -8,12 +8,13 @@ if not m:
     sys.exit('kShader not found')
 hlsl = m.group(1)
 ok = True
-for entry, stage in (('VSMain', 'vert'), ('PSMain', 'frag'), ('PSCancel', 'frag'), ('PSDiff', 'frag'), ('PSReduce8', 'frag')):
+for entry, stage, defs in (('VSMain', 'vert', []), ('PSMain', 'frag', []), ('PSMain', 'frag', ['-DOTF_GATHER=1']),
+                           ('PSCancel', 'frag', []), ('PSDiff', 'frag', []), ('PSReduce8', 'frag', []), ('PSSame', 'frag', [])):
     with tempfile.NamedTemporaryFile('w', suffix='.hlsl', delete=False) as f:
         f.write(hlsl)
-    r = subprocess.run(['glslangValidator', '-V', '-D', '-S', stage, '-e', entry, '-o', os.devnull, f.name], capture_output=True, text=True)
+    r = subprocess.run(['glslangValidator', '-V', '-D', *defs, '-S', stage, '-e', entry, '-o', os.devnull, f.name], capture_output=True, text=True)
     os.unlink(f.name)
-    print(entry, 'OK' if r.returncode == 0 else 'FAILED')
+    print(entry + (' (Gather)' if defs else ''), 'OK' if r.returncode == 0 else 'FAILED')
     if r.returncode != 0:
         print(r.stdout, r.stderr)
         ok = False
